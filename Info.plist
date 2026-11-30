@@ -12,8 +12,10 @@
     <string>1</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>يتطلب تطبيق TRUST STORE الوصول لمكتبة الصور لنقل الوسائط والنسخ الاحتياطي السريع.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>نحتاج هذا الإذن لحفظ الصور التي تم نقلها من الكمبيوتر إلى معرض الصور الخاص بك.</string>
+    <string>يتطلب تطبيق TRUST STORE إذن حفظ الصور لنقل واستعادة الوسائط إلى جهازك.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

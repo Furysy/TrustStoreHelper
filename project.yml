@@ -19,6 +19,7 @@ targets:
         CFBundleDisplayName: "Trust Store"
         CFBundleURLTypes:
           - CFBundleURLSchemes: [truststoreimport]
-        NSPhotoLibraryAddUsageDescription: NeedsPhotoAccess
+        NSPhotoLibraryUsageDescription: "يتطلب تطبيق TRUST STORE الوصول لمكتبة الصور لنقل الوسائط والنسخ الاحتياطي السريع."
+        NSPhotoLibraryAddUsageDescription: "يتطلب تطبيق TRUST STORE إذن حفظ الصور لنقل واستعادة الوسائط إلى جهازك."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
