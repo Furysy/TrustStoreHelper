@@ -1,0 +1,180 @@
+name: Build iOS Companion IPA
+
+# Builds TRUST_STORE_Helper.ipa from the SwiftUI companion sources on a clean macOS
+# runner. Unsigned is the default: TRUST STORE signs the app with the user's Apple ID
+# during USB installation, so CI must not fail when no signing secrets are configured.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-companion-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build TrustStoreHelper.ipa
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          sw_vers
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      # Complete signing secrets => manual distribution signing.
+      # No signing secrets => unsigned build (the desktop app signs at install time).
+      # A partial set of signing secrets is a configuration error and fails loudly.
+      - name: Resolve signing mode
+        id: signing
+        env:
+          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          provided=0
+          [ -n "${IOS_CERTIFICATE_P12_BASE64:-}" ] && provided=$((provided + 1))
+          [ -n "${IOS_CERTIFICATE_PASSWORD:-}" ] && provided=$((provided + 1))
+          [ -n "${IOS_PROVISIONING_PROFILE_BASE64:-}" ] && provided=$((provided + 1))
+          [ -n "${IOS_TEAM_ID:-}" ] && provided=$((provided + 1))
+
+          if [ "$provided" -eq 0 ]; then
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            echo "SIGNING_MODE=unsigned" >> "$GITHUB_ENV"
+            echo "No signing secrets found: building an unsigned IPA (desktop signs at install time)."
+          elif [ "$provided" -eq 4 ]; then
+            echo "mode=manual" >> "$GITHUB_OUTPUT"
+            echo "SIGNING_MODE=manual" >> "$GITHUB_ENV"
+            echo "All signing secrets found: manual distribution signing."
+          else
+            echo "::error::Incomplete iOS signing secrets ($provided/4). Set all of IOS_CERTIFICATE_P12_BASE64, IOS_CERTIFICATE_PASSWORD, IOS_PROVISIONING_PROFILE_BASE64 and IOS_TEAM_ID, or remove all of them for an unsigned build."
+            exit 1
+          fi
+
+      - name: Import signing certificate and profile
+        if: steps.signing.outputs.mode == 'manual'
+        env:
+          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_SIGNING_IDENTITY: ${{ secrets.IOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PATH="$PROFILE_DIR/build.mobileprovision"
+
+          echo -n "$IOS_CERTIFICATE_P12_BASE64" | openssl base64 -d -A -out "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$PROFILE_DIR"
+          echo -n "$IOS_PROVISIONING_PROFILE_BASE64" | openssl base64 -d -A -out "$PROFILE_PATH"
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
+          PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
+          PROFILE_APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist" || true)"
+          PROFILE_TEAM="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist" || true)"
+
+          echo "Profile: $PROFILE_NAME ($PROFILE_UUID)"
+          echo "Profile app id: ${PROFILE_APP_ID:-unknown}"
+          echo "Profile team: ${PROFILE_TEAM:-unknown}"
+          if [ -n "${PROFILE_APP_ID:-}" ] && [[ "$PROFILE_APP_ID" != *com.truststore.companion ]]; then
+            echo "::warning::Provisioning profile is not for com.truststore.companion; installation may fail."
+          fi
+
+          {
+            echo "IOS_PROVISIONING_PROFILE_SPECIFIER=$PROFILE_UUID"
+            echo "IOS_TEAM_ID=$IOS_TEAM_ID"
+            echo "IOS_SIGNING_IDENTITY=${IOS_SIGNING_IDENTITY:-Apple Distribution}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build IPA
+        run: |
+          chmod +x build-ipa.sh
+          ./build-ipa.sh
+
+      - name: Show IPA contents
+        run: |
+          ls -lh TRUST_STORE_Helper.ipa
+          unzip -l TRUST_STORE_Helper.ipa | sed -n '1,20p'
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRUST_STORE_Helper-ipa
+          path: TRUST_STORE_Helper.ipa
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 9
+
+      - name: Attach IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TRUST_STORE_Helper.ipa
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish download instructions
+        if: always()
+        run: |
+          {
+            echo "## TRUST STORE iOS Companion"
+            echo ""
+            if [ "${{ steps.signing.outputs.mode }}" = "manual" ]; then
+              echo "- Signing: **manual distribution** (certificate/profile imported from secrets)"
+            else
+              echo "- Signing: **unsigned** — TRUST STORE signs the app with the user's Apple ID during USB install"
+            fi
+            echo "- Workflow: \`.github/workflows/build-ios-companion.yml\` on \`macos-latest\`"
+            echo ""
+            echo "### Download & install"
+            echo "1. Open this Actions run → **Artifacts** → download **TRUST_STORE_Helper-ipa**."
+            echo "2. Extract it (the artifact is normally a zip) to get \`TRUST_STORE_Helper.ipa\`."
+            echo "3. Copy it to **\`App_v3/bin/TRUST_STORE_Helper.ipa\`** in the TRUST STORE workspace."
+            echo "4. Restart TRUST STORE; the next USB import detects the changed IPA and re-installs the updated helper."
+            if [ -f TRUST_STORE_Helper.ipa ]; then
+              echo ""
+              echo "SHA-256: \`$(shasum -a 256 TRUST_STORE_Helper.ipa | awk '{print $1}')\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup signing keychain
+        if: always() && steps.signing.outputs.mode == 'manual'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/build.mobileprovision"

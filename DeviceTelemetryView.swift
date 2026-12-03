@@ -1,68 +1,393 @@
+import Foundation
 import SwiftUI
+import UIKit
 
+/// M3-inspired companion screen adapted to iOS.
+///
+/// Three surface states, packed into one screen with no long scrolling:
+///   1. Photos permission request.
+///   2. Idle / ready (brand mark + status badge + manual sync).
+///   3. Active transfer (progress ring, X of Y, live MB/s).
 struct DeviceTelemetryView: View {
     @ObservedObject var bridge: UsbHttpServer
 
-    private var formattedCountdown: String {
-        let mins = bridge.remainingSeconds / 60
-        let secs = bridge.remainingSeconds % 60
-        return String(format: "%02d:%02d", mins, secs)
+    // Trust Store brand palette (dark M3 tonal surfaces).
+    private let bgTop = Color(red: 0.03, green: 0.05, blue: 0.09)
+    private let bgBottom = Color(red: 0.05, green: 0.09, blue: 0.15)
+    private let surface = Color(red: 0.08, green: 0.11, blue: 0.17)
+    private let surfaceHigh = Color(red: 0.12, green: 0.16, blue: 0.24)
+    private let outline = Color.white.opacity(0.08)
+    private let brand = Color(red: 0.13, green: 0.83, blue: 0.93)
+    private let brandDeep = Color(red: 0.24, green: 0.52, blue: 0.96)
+    private let success = Color(red: 0.20, green: 0.83, blue: 0.60)
+    private let warning = Color(red: 0.98, green: 0.75, blue: 0.27)
+    private let danger = Color(red: 0.94, green: 0.32, blue: 0.40)
+
+    private var permissionNeeded: Bool {
+        switch bridge.photoAuth {
+        case "Authorized", "Limited":
+            return false
+        default:
+            return true
+        }
+    }
+
+    private var permissionDenied: Bool {
+        bridge.photoAuth == "Denied" || bridge.photoAuth == "Restricted (Parental Controls)"
+    }
+
+    private var transferring: Bool {
+        bridge.isScanning
+            || (bridge.totalCount > 0 && bridge.importedCount < bridge.totalCount)
+    }
+
+    private var progress: Double {
+        guard bridge.totalCount > 0 else { return 0 }
+        return min(1, max(0, Double(bridge.importedCount) / Double(bridge.totalCount)))
+    }
+
+    private var remaining: Int {
+        max(0, bridge.totalCount - bridge.importedCount)
+    }
+
+    private var speedMBps: Double {
+        bridge.transferBytesPerSecond / (1024 * 1024)
+    }
+
+    private var statusColor: Color {
+        if permissionDenied { return danger }
+        if permissionNeeded { return warning }
+        return transferring ? brand : success
+    }
+
+    private var statusLabel: String {
+        if permissionDenied { return "الإذن مرفوض" }
+        if permissionNeeded { return "بانتظار إذن الصور" }
+        return transferring ? "جاري النقل" : "متصل وجاهز"
     }
 
     var body: some View {
-        NavigationView {
-            List {
-                Section("TRUST STORE USB Bridge") {
-                    LabeledContent("Status", value: bridge.statusText)
-                    LabeledContent("Photos Permission", value: bridge.photoAuth)
-                    LabeledContent("Imported Items", value: "\(bridge.importedCount) / \(bridge.totalCount)")
-                    LabeledContent("Max File Limit", value: "2.0 GB (Photos + Videos + Albums)")
-                    if !bridge.lastError.isEmpty {
-                        LabeledContent("Last Error", value: bridge.lastError)
-                    }
+        ZStack {
+            LinearGradient(
+                colors: [bgTop, bgBottom],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
-                    if bridge.acceptEnabled {
-                        HStack {
-                            Label("USB Import Open: \(formattedCountdown)", systemImage: "lock.open.fill")
-                                .foregroundColor(.green)
-                            Spacer()
-                            Button("Close Now", role: .destructive) {
-                                bridge.disableAccept()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    } else {
-                        Button {
-                            bridge.enableAcceptForTenMinutes()
-                        } label: {
-                            Label("السماح باستيراد الوسائط عبر USB (10 دقائق)", systemImage: "arrow.down.circle.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+            VStack(spacing: 16) {
+                header
+                Spacer(minLength: 0)
+                stateCard
+                Spacer(minLength: 0)
+                footer
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 16)
+        }
+        .preferredColorScheme(.dark)
+    }
 
-                    Button {
-                        bridge.scanAndImportPendingFiles()
-                    } label: {
-                        Label(
-                            bridge.isScanning ? "جاري المزامنة..." : "مزامنة/استيراد الآن",
-                            systemImage: "arrow.triangle.2.circlepath"
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            brandMark(size: 44)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("TRUST STORE")
+                    .font(.system(size: 17, weight: .heavy, design: .rounded))
+                    .tracking(1.4)
+                    .foregroundColor(.white)
+                Text("iOS Companion · USB Bridge")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            Spacer(minLength: 8)
+            statusBadge
+        }
+    }
+
+    private var statusBadge: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .shadow(color: statusColor.opacity(0.8), radius: 4)
+            Text(statusLabel)
+                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                .foregroundColor(statusColor)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(statusColor.opacity(0.12))
+        .overlay(
+            Capsule().stroke(statusColor.opacity(0.35), lineWidth: 1)
+        )
+        .clipShape(Capsule())
+    }
+
+    private func brandMark(size: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [brand, brandDeep],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Text("TS")
+                .font(.system(size: size * 0.34, weight: .black, design: .rounded))
+                .foregroundColor(Color(red: 0.02, green: 0.07, blue: 0.12))
+        }
+        .frame(width: size, height: size)
+        .shadow(color: brand.opacity(0.35), radius: size * 0.18, y: 4)
+    }
+
+    // MARK: - State card
+
+    @ViewBuilder
+    private var stateCard: some View {
+        Group {
+            if permissionNeeded {
+                permissionCard
+            } else if transferring {
+                transferCard
+            } else {
+                readyCard
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(20)
+        .background(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .stroke(outline, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
+    }
+
+    private var permissionCard: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(warning.opacity(0.12))
+                    .frame(width: 92, height: 92)
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundColor(warning)
+            }
+
+            Text(permissionDenied ? "الوصول إلى الصور مغلق" : "نحتاج إذن الوصول إلى الصور")
+                .font(.system(size: 17, weight: .heavy, design: .rounded))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+
+            Text(
+                permissionDenied
+                    ? "فعّل «الصور» من إعدادات الآيفون ثم عد إلى التطبيق لبدء الحفظ التلقائي."
+                    : "يُستخدم الوصول لحفظ الصور والفيديوهات المستوردة عبر USB في ألبوم الكاميرا مباشرة."
+            )
+            .font(.system(size: 12, weight: .medium, design: .rounded))
+            .foregroundColor(.white.opacity(0.62))
+            .multilineTextAlignment(.center)
+            .lineSpacing(3)
+            .padding(.horizontal, 6)
+
+            Button {
+                bridge.requestPhotoPermission()
+            } label: {
+                Text(permissionDenied ? "فتح الإعدادات" : "السماح بالوصول إلى الصور")
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(red: 0.03, green: 0.07, blue: 0.12))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(
+                        Capsule().fill(
+                            LinearGradient(
+                                colors: [brand, brandDeep],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
                         )
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(bridge.isScanning)
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var readyCard: some View {
+        VStack(spacing: 14) {
+            brandMark(size: 88)
+                .padding(.top, 4)
+
+            Text("جاهز للاستيراد")
+                .font(.system(size: 18, weight: .heavy, design: .rounded))
+                .foregroundColor(.white)
+
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 11, weight: .bold))
+                Text("USB Bridge Active")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+            }
+            .foregroundColor(success)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(success.opacity(0.12))
+            .clipShape(Capsule())
+
+            Text(bridge.statusText)
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.5))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+
+            Button {
+                bridge.scanAndImportPendingFiles()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("مزامنة واستيراد الآن")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
                 }
-                Section("USB Pairing Token (Optional Header)") {
-                    Text(bridge.pairingToken)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
+                .foregroundColor(brand)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    Capsule().fill(surfaceHigh)
+                )
+                .overlay(
+                    Capsule().stroke(brand.opacity(0.35), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(bridge.isScanning)
+        }
+    }
+
+    private var transferCard: some View {
+        VStack(spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("جاري استيراد الوسائط")
+                        .font(.system(size: 15.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white)
+                    Text("يتم الحفظ في ألبوم الكاميرا")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.55))
                 }
-                Section("Device Specs") {
-                    LabeledContent("Name", value: UIDevice.current.name)
-                    LabeledContent("System", value: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
-                    LabeledContent("Model", value: UIDevice.current.model)
+                Spacer()
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.system(size: 22, weight: .black, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(brand)
+            }
+
+            ZStack {
+                Circle()
+                    .stroke(surfaceHigh, lineWidth: 11)
+                    .frame(width: 140, height: 140)
+                Circle()
+                    .trim(from: 0, to: max(progress, 0.015))
+                    .stroke(
+                        AngularGradient(
+                            colors: [brand, brandDeep, brand],
+                            center: .center
+                        ),
+                        style: StrokeStyle(lineWidth: 11, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 140, height: 140)
+                    .shadow(color: brand.opacity(0.4), radius: 8)
+                VStack(spacing: 1) {
+                    Text("\(bridge.importedCount)")
+                        .font(.system(size: 30, weight: .black, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.white)
+                    Text("من \(bridge.totalCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.white.opacity(0.5))
                 }
             }
-            .navigationTitle("TRUST STORE Companion")
+            .padding(.vertical, 2)
+
+            HStack(spacing: 10) {
+                metricTile(
+                    icon: "speedometer",
+                    label: "السرعة",
+                    value: String(format: "%.1f MB/s", speedMBps)
+                )
+                metricTile(
+                    icon: "clock.arrow.circlepath",
+                    label: "المتبقي",
+                    value: "\(remaining)"
+                )
+            }
+
+            if !bridge.lastError.isEmpty {
+                Text(bridge.lastError)
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundColor(danger)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
         }
+    }
+
+    private func metricTile(icon: String, label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(brand)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.45))
+                Text(value)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.white)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(surfaceHigh)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "iphone")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(UIDevice.current.name)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+            }
+            HStack(spacing: 6) {
+                Text("رمز الاقتران")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                Text(bridge.pairingToken)
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+            }
+        }
+        .foregroundColor(.white.opacity(0.38))
     }
 }

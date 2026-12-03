@@ -11,14 +11,13 @@ final class UsbHttpServer: ObservableObject {
     @Published var totalCount = 0
     @Published var lastError = ""
     @Published var pairingToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    @Published var acceptEnabled = false
-    @Published var remainingSeconds = 0
+    @Published var acceptEnabled = true
     @Published var isScanning = false
+    /// Live throughput of the current import batch (bytes/second).
+    @Published var transferBytesPerSecond: Double = 0
 
     private var listener: NWListener?
     private let port: NWEndpoint.Port = 8765
-    private let maxUploadBytes: Int64 = 2 * 1024 * 1024 * 1024 // 2 GB cap
-    private var countdownTimer: Timer?
     private var scanTimer: Timer?
     private let importQueue = DispatchQueue(label: "com.truststore.companion.import")
     private var batchRunning = false
@@ -26,11 +25,18 @@ final class UsbHttpServer: ObservableObject {
     private var batchImported = 0
     private var batchTotal = 0
     private var hasStarted = false
+    /// Guards against duplicate/concurrent processing of the same file path.
+    private var processingPaths = Set<String>()
+    /// Last observed size per path; a file is imported only after its size is stable.
+    private var observedSizes: [String: (size: Int64, at: Date)] = [:]
     /// Failed paths are retried only after a short cooldown so a corrupt file
     /// cannot trigger a failed Photos write on every scanner tick.
     private var failedPaths: [String: Date] = [:]
     private var lastScanLogAt = Date.distantPast
     private var lastScanSignature = ""
+    /// Byte accounting for the live MB/s readout on the companion screen.
+    private var batchBytesDone: Int64 = 0
+    private var batchStartedAt: Date?
 
     private static let mediaExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff",
@@ -86,7 +92,6 @@ final class UsbHttpServer: ObservableObject {
 
     deinit {
         scanTimer?.invalidate()
-        countdownTimer?.invalidate()
     }
 
     /// Periodically checks the HouseArrest-visible folders even while the app is
@@ -135,6 +140,9 @@ final class UsbHttpServer: ObservableObject {
                 if !self.batchActive {
                     self.batchActive = true
                     self.batchImported = 0
+                    self.batchBytesDone = 0
+                    self.batchStartedAt = Date()
+                    DispatchQueue.main.async { self.transferBytesPerSecond = 0 }
                 }
                 self.batchTotal = self.batchImported + pending
                 let imported = self.batchImported
@@ -159,28 +167,22 @@ final class UsbHttpServer: ObservableObject {
         scanAndImportPendingFiles()
     }
 
-    func enableAcceptForTenMinutes() {
-        DispatchQueue.main.async {
-            self.countdownTimer?.invalidate()
-            self.acceptEnabled = true
-            self.remainingSeconds = 600
-            self.countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
-                guard let self = self else { t.invalidate(); return }
-                if self.remainingSeconds > 1 {
-                    self.remainingSeconds -= 1
-                } else {
-                    self.disableAccept()
+    /// Called by the M3 permission card. Re-requests access, or deep-links to
+    /// Settings when the user previously denied Photos access.
+    func requestPhotoPermission() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .denied || status == .restricted {
+            DispatchQueue.main.async {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
                 }
             }
+            return
         }
-    }
-
-    func disableAccept() {
-        DispatchQueue.main.async {
-            self.countdownTimer?.invalidate()
-            self.countdownTimer = nil
-            self.acceptEnabled = false
-            self.remainingSeconds = 0
+        ensurePhotoAccess { [weak self] granted in
+            if granted {
+                self?.scanAndImportPendingFiles()
+            }
         }
     }
 
@@ -274,7 +276,13 @@ final class UsbHttpServer: ObservableObject {
             let media = contents.filter { isImportableMedia($0) }
             dirSummaries.append("\(dir.path) [\(media.count)]")
             for url in media {
+                if processingPaths.contains(url.path) {
+                    continue
+                }
                 if let failedAt = failedPaths[url.path], now.timeIntervalSince(failedAt) < 60 {
+                    continue
+                }
+                guard isReadyToImport(url, now: now) else {
                     continue
                 }
                 if seen.insert(url.path).inserted {
@@ -283,6 +291,9 @@ final class UsbHttpServer: ObservableObject {
                 }
             }
         }
+
+        // Drop stale size observations so long-running sessions stay bounded.
+        observedSizes = observedSizes.filter { now.timeIntervalSince($0.value.at) < 300 }
 
         let signature = dirSummaries.joined(separator: " | ")
         if signature != lastScanSignature || now.timeIntervalSince(lastScanLogAt) >= 30 {
@@ -302,6 +313,25 @@ final class UsbHttpServer: ObservableObject {
         guard Self.mediaExtensions.contains(url.pathExtension.lowercased()) else { return false }
         let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
         return values?.isRegularFile == true
+    }
+
+    /// A file is importable only after the desktop finished writing it: no `.ts_part`
+    /// counterpart, a non-zero size and an unchanged size across two scans.
+    private func isReadyToImport(_ url: URL, now: Date) -> Bool {
+        let path = url.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return false }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { return false }
+        let modified = attrs[.modificationDate] as? Date ?? .distantPast
+        if now.timeIntervalSince(modified) < 1.0 {
+            observedSizes[path] = (size, now)
+            return false
+        }
+        if let prev = observedSizes[path], prev.size == size, now.timeIntervalSince(prev.at) >= 0.8 {
+            return true
+        }
+        observedSizes[path] = (size, now)
+        return false
     }
 
     private func importBatch(_ files: [URL], index: Int) {
@@ -329,37 +359,56 @@ final class UsbHttpServer: ObservableObject {
             return
         }
         let url = files[index]
-        saveMedia(fileURL: url, albumName: "") { [weak self] ok, msg in
+        importQueue.async { [weak self] in
             guard let self = self else { return }
-            if ok {
-                try? FileManager.default.removeItem(at: url)
-                self.log("saved to Photos and removed: \(url.path)")
+            guard !self.processingPaths.contains(url.path) else {
+                DispatchQueue.main.async { self.importBatch(files, index: index + 1) }
+                return
+            }
+            self.processingPaths.insert(url.path)
+            let fileSize = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            self.saveMedia(fileURL: url, albumName: "") { [weak self] ok, msg in
+                guard let self = self else { return }
+                if ok {
+                    try? FileManager.default.removeItem(at: url)
+                    self.log("saved to Photos and removed: \(url.path)")
+                } else {
+                    self.log("save failed: \(url.path) :: \(msg)")
+                }
                 self.importQueue.async {
-                    self.batchImported += 1
-                    self.failedPaths.removeValue(forKey: url.path)
-                    let imported = self.batchImported
-                    let total = max(self.batchTotal, imported)
-                    DispatchQueue.main.async {
-                        self.importedCount = imported
-                        self.totalCount = total
-                        self.lastError = ""
-                        self.statusText = "Importing \(imported) / \(total)"
+                    self.processingPaths.remove(url.path)
+                    if ok {
+                        self.batchImported += 1
+                        self.batchBytesDone += fileSize
+                        let elapsed = max(Date().timeIntervalSince(self.batchStartedAt ?? Date()), 0.25)
+                        let speed = Double(self.batchBytesDone) / elapsed
+                        self.failedPaths.removeValue(forKey: url.path)
+                        self.observedSizes.removeValue(forKey: url.path)
+                        let imported = self.batchImported
+                        let total = max(self.batchTotal, imported)
+                        DispatchQueue.main.async {
+                            self.importedCount = imported
+                            self.totalCount = total
+                            self.transferBytesPerSecond = speed
+                            self.lastError = ""
+                            self.statusText = "Importing \(imported) / \(total)"
+                        }
+                    } else {
+                        self.failedPaths[url.path] = Date()
+                        let imported = self.batchImported
+                        let total = max(self.batchTotal, imported)
+                        DispatchQueue.main.async {
+                            self.importedCount = imported
+                            self.totalCount = total
+                            self.lastError = msg
+                        }
                     }
                 }
-            } else {
-                self.log("save failed: \(url.path) :: \(msg)")
-                self.importQueue.async {
-                    self.failedPaths[url.path] = Date()
-                    let imported = self.batchImported
-                    let total = max(self.batchTotal, imported)
-                    DispatchQueue.main.async {
-                        self.importedCount = imported
-                        self.totalCount = total
-                        self.lastError = msg
-                    }
+                // Process the next file immediately; no waiting for the whole batch.
+                DispatchQueue.main.async {
+                    self.importBatch(files, index: index + 1)
                 }
             }
-            self.importBatch(files, index: index + 1)
         }
     }
 
@@ -401,7 +450,7 @@ final class UsbHttpServer: ObservableObject {
         hdrStr: String,
         firstLine: String
     ) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { data, _, isComplete, _ in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024 * 1024) { data, _, isComplete, _ in
             var hBuf = hdrBuffer
             var fh = bodyFile
             var tUrl = tmpUrl
@@ -418,10 +467,6 @@ final class UsbHttpServer: ObservableObject {
                         hText = String(data: hdrData, encoding: .utf8) ?? ""
                         fLine = hText.components(separatedBy: "\r\n").first ?? ""
                         expLen = self.parseContentLength(hText)
-                        if expLen > self.maxUploadBytes {
-                            self.sendJson(conn: conn, status: "413 Payload Too Large", json: "{\"ok\":false,\"error\":\"Exceeds 2 GB limit\"}")
-                            return
-                        }
                         let target = fLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
                         let filename = self.queryParam(target, key: "filename") ?? "media.jpg"
                         let ext = (filename as NSString).pathExtension.isEmpty ? "jpg" : (filename as NSString).pathExtension
@@ -440,13 +485,6 @@ final class UsbHttpServer: ObservableObject {
                     try? fh?.write(chunk)
                     writLen += Int64(chunk.count)
                 }
-            }
-
-            if writLen > self.maxUploadBytes {
-                try? fh?.close()
-                if let u = tUrl { try? FileManager.default.removeItem(at: u) }
-                self.sendJson(conn: conn, status: "413 Payload Too Large", json: "{\"ok\":false,\"error\":\"Exceeds 2 GB limit\"}")
-                return
             }
 
             if fh != nil && writLen >= expLen {
@@ -504,10 +542,10 @@ final class UsbHttpServer: ObservableObject {
     private func dispatch(hdrStr: String, firstLine: String, tmpFileUrl: URL?, conn: NWConnection) {
         let provided = parseHeader(hdrStr, name: "X-TS-Token") ?? ""
         let tokenValid = constantTimeEquals(provided, pairingToken)
-        let sessionActive = acceptEnabled && remainingSeconds > 0
+        let sessionActive = acceptEnabled
         if !tokenValid && !sessionActive {
             if let u = tmpFileUrl { try? FileManager.default.removeItem(at: u) }
-            sendJson(conn: conn, status: "403 Forbidden", json: "{\"ok\":false,\"error\":\"Tap Allow USB Import on iPhone or provide X-TS-Token\"}")
+            sendJson(conn: conn, status: "403 Forbidden", json: "{\"ok\":false,\"error\":\"Provide the X-TS-Token pairing header shown in the Trust Store companion app\"}")
             return
         }
         let parts = firstLine.split(separator: " ")
