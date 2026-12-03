@@ -15,9 +15,9 @@ jobs:
         run: |
           mkdir Payload
           mv build/Build/Products/Release-iphoneos/TrustStoreHelper.app Payload/
-          zip -r TrustStoreHelper.ipa Payload
+          zip -r TRUST_STORE_Helper.ipa Payload
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: TrustStoreHelper-IPA
-          path: TrustStoreHelper.ipa
+          name: TRUST_STORE_Helper-IPA
+          path: TRUST_STORE_Helper.ipa

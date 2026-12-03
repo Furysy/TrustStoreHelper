@@ -5,21 +5,17 @@ targets:
   TrustStoreHelper:
     type: application
     platform: iOS
-    deploymentTarget: 14.0
+    deploymentTarget: 16.0
     sources:
-      - Sources
+      - UsbHttpServer.swift
+      - TrustStoreCompanionApp.swift
+      - DeviceTelemetryView.swift
       - Assets.xcassets
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        INFOPLIST_KEY_CFBundleDisplayName: "Trust Store"
-    info:
-      path: Info.plist
-      properties:
-        CFBundleDisplayName: "Trust Store"
-        CFBundleURLTypes:
-          - CFBundleURLSchemes: [truststoreimport]
-        NSPhotoLibraryUsageDescription: "يتطلب تطبيق TRUST STORE الوصول لمكتبة الصور لنقل الوسائط والنسخ الاحتياطي السريع."
-        NSPhotoLibraryAddUsageDescription: "يتطلب تطبيق TRUST STORE إذن حفظ الصور لنقل واستعادة الوسائط إلى جهازك."
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
+        PRODUCT_BUNDLE_IDENTIFIER: com.truststore.companion
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"

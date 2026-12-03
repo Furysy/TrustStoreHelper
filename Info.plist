@@ -2,28 +2,25 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key>
-    <string>com.truststore.helper</string>
-    <key>CFBundleName</key>
-    <string>TrustStore</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSRequiresIPhoneOS</key>
-    <true/>
-    <key>NSPhotoLibraryUsageDescription</key>
-    <string>يتطلب تطبيق TRUST STORE الوصول لمكتبة الصور لنقل الوسائط والنسخ الاحتياطي السريع.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>يتطلب تطبيق TRUST STORE إذن حفظ الصور لنقل واستعادة الوسائط إلى جهازك.</string>
+    <key>CFBundleDevelopmentRegion</key><string>ar</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key><string>com.truststore.companion</string>
+    <key>CFBundleName</key><string>TRUST STORE Companion</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>3.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>Needed to import and sync photos with TRUST STORE desktop over USB.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>Needed to save photos transferred from TRUST STORE desktop.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Needed to communicate with TRUST STORE desktop over USB iproxy/Wi-Fi.</string>
+    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
             <key>CFBundleURLSchemes</key>
-            <array>
-                <string>truststoreimport</string>
-            </array>
+            <array><string>truststoreimport</string></array>
         </dict>
     </array>
+    <key>UIFileSharingEnabled</key><true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 </dict>
 </plist>

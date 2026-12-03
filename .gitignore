@@ -1,0 +1,11 @@
+# Xcode / XcodeGen build artifacts
+build/
+DerivedData/
+Payload/
+*.ipa
+*.xcworkspace/
+xcuserdata/
+*.xcodeproj
+
+# macOS
+.DS_Store
