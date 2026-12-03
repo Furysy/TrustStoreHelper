@@ -13,6 +13,7 @@ final class UsbHttpServer: ObservableObject {
     @Published var pairingToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     @Published var acceptEnabled = false
     @Published var remainingSeconds = 0
+    @Published var isScanning = false
 
     private var listener: NWListener?
     private let port: NWEndpoint.Port = 8765
@@ -28,6 +29,8 @@ final class UsbHttpServer: ObservableObject {
     /// Failed paths are retried only after a short cooldown so a corrupt file
     /// cannot trigger a failed Photos write on every scanner tick.
     private var failedPaths: [String: Date] = [:]
+    private var lastScanLogAt = Date.distantPast
+    private var lastScanSignature = ""
 
     private static let mediaExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff",
@@ -111,6 +114,7 @@ final class UsbHttpServer: ObservableObject {
                         self.lastError = denied
                     }
                 }
+                self.publishScanState(false)
                 return
             }
             self.importQueue.async { [weak self] in
@@ -118,13 +122,16 @@ final class UsbHttpServer: ObservableObject {
                 let files = self.collectPendingMedia()
                 let staging = self.collectStagingMediaPaths()
                 let pending = files.count + staging.count
+                self.log("scan result pending=\(pending) ready=\(files.count) staging=\(staging.count)")
 
                 if pending == 0 {
                     if !self.batchRunning {
                         self.batchActive = false
                     }
+                    self.publishScanState(false)
                     return
                 }
+                self.publishScanState(true)
                 if !self.batchActive {
                     self.batchActive = true
                     self.batchImported = 0
@@ -182,13 +189,35 @@ final class UsbHttpServer: ObservableObject {
     private func scanDirectories() -> [URL] {
         let fm = FileManager.default
         var dirs: [URL] = []
-        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
-            dirs.append(docs)
-            dirs.append(docs.appendingPathComponent("Inbox", isDirectory: true))
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                dirs.append(url)
+            }
         }
-        // Root of the app container (HouseArrest `vend_container` fallback).
-        dirs.append(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            add(docs)
+            add(docs.appendingPathComponent("Inbox", isDirectory: true))
+        }
+        // Root of the app container (HouseArrest `vend_container` fallback), plus its tmp folder.
+        let root = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        add(root)
+        add(root.appendingPathComponent("tmp", isDirectory: true))
+        add(fm.temporaryDirectory)
         return dirs
+    }
+
+    private func log(_ message: String) {
+        NSLog("[TrustStoreCompanion] %@", message)
+    }
+
+    private func publishScanState(_ scanning: Bool) {
+        DispatchQueue.main.async {
+            if self.isScanning != scanning {
+                self.isScanning = scanning
+            }
+        }
     }
 
     /// Counts media that the desktop is still writing as `<name>.<ext>.ts_part`.
@@ -199,9 +228,15 @@ final class UsbHttpServer: ObservableObject {
         let now = Date()
         var bases = Set<String>()
         for dir in scanDirectories() {
-            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
-            for name in names {
-                guard name.lowercased().hasSuffix(".ts_part") else { continue }
+            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {
+                log("staging dir missing/unreadable: \(dir.path)")
+                continue
+            }
+            let staging = names.filter { $0.lowercased().hasSuffix(".ts_part") }
+            if !staging.isEmpty {
+                log("staging dir=\(dir.path) ts_part=\(staging.count)")
+            }
+            for name in staging {
                 let base = String(name.dropLast(".ts_part".count))
                 guard Self.mediaExtensions.contains((base as NSString).pathExtension.lowercased()) else {
                     continue
@@ -223,10 +258,12 @@ final class UsbHttpServer: ObservableObject {
         var seen = Set<String>()
         var files: [URL] = []
         let now = Date()
+        var dirSummaries: [String] = []
 
         for dir in scanDirectories() {
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: dir.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                dirSummaries.append("\(dir.path) [missing]")
                 continue
             }
             let contents = (try? fm.contentsOfDirectory(
@@ -234,14 +271,24 @@ final class UsbHttpServer: ObservableObject {
                 includingPropertiesForKeys: [.isRegularFileKey],
                 options: [.skipsHiddenFiles]
             )) ?? []
-            for url in contents where isImportableMedia(url) {
+            let media = contents.filter { isImportableMedia($0) }
+            dirSummaries.append("\(dir.path) [\(media.count)]")
+            for url in media {
                 if let failedAt = failedPaths[url.path], now.timeIntervalSince(failedAt) < 60 {
                     continue
                 }
                 if seen.insert(url.path).inserted {
                     files.append(url)
+                    log("pending media: \(url.path)")
                 }
             }
+        }
+
+        let signature = dirSummaries.joined(separator: " | ")
+        if signature != lastScanSignature || now.timeIntervalSince(lastScanLogAt) >= 30 {
+            lastScanSignature = signature
+            lastScanLogAt = now
+            log("scanned dirs=\(scanDirectories().count) pending=\(files.count) :: \(signature)")
         }
         return files.sorted { $0.path < $1.path }
     }
@@ -267,12 +314,16 @@ final class UsbHttpServer: ObservableObject {
                 if pending == 0 {
                     self.batchActive = false
                 }
+                self.publishScanState(pending > 0)
                 let imported = self.batchImported
                 let total = self.batchTotal
+                self.log("batch finished imported=\(imported) total=\(total) pending=\(pending)")
                 DispatchQueue.main.async {
                     self.importedCount = imported
                     self.totalCount = total
-                    self.statusText = "Importing \(imported) / \(total)"
+                    self.statusText = pending == 0
+                        ? "Library up to date (\(imported) imported)"
+                        : "Importing \(imported) / \(total)"
                 }
             }
             return
@@ -282,6 +333,7 @@ final class UsbHttpServer: ObservableObject {
             guard let self = self else { return }
             if ok {
                 try? FileManager.default.removeItem(at: url)
+                self.log("saved to Photos and removed: \(url.path)")
                 self.importQueue.async {
                     self.batchImported += 1
                     self.failedPaths.removeValue(forKey: url.path)
@@ -295,6 +347,7 @@ final class UsbHttpServer: ObservableObject {
                     }
                 }
             } else {
+                self.log("save failed: \(url.path) :: \(msg)")
                 self.importQueue.async {
                     self.failedPaths[url.path] = Date()
                     let imported = self.batchImported

@@ -39,6 +39,17 @@ struct DeviceTelemetryView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
+
+                    Button {
+                        bridge.scanAndImportPendingFiles()
+                    } label: {
+                        Label(
+                            bridge.isScanning ? "جاري المزامنة..." : "مزامنة/استيراد الآن",
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(bridge.isScanning)
                 }
                 Section("USB Pairing Token (Optional Header)") {
                     Text(bridge.pairingToken)
