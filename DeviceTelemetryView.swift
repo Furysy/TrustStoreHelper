@@ -341,7 +341,7 @@ struct DeviceTelemetryView: View {
                     .animation(.easeOut(duration: 0.35), value: progress)
 
                 VStack(spacing: 2) {
-                    Text("\(Int((progress * 100).rounded()))%")
+                    Text(progress >= 0.999 ? "100%" : String(format: "%.1f%%", progress * 100))
                         .font(.system(size: 34, weight: .black, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.white)
