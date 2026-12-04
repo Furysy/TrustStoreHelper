@@ -13,6 +13,8 @@ final class UsbHttpServer: ObservableObject {
     @Published var pairingToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     @Published var acceptEnabled = true
     @Published var isScanning = false
+    /// True while an HTTP upload body is still streaming over the USB bridge.
+    @Published var isReceivingUpload = false
     /// Live throughput of the current import batch (bytes/second).
     @Published var transferBytesPerSecond: Double = 0
 
@@ -24,6 +26,8 @@ final class UsbHttpServer: ObservableObject {
     private var batchActive = false
     private var batchImported = 0
     private var batchTotal = 0
+    /// Tracks whether the in-flight HTTP upload already entered the counters.
+    private var uploadCounted = false
     private var hasStarted = false
     /// Guards against duplicate/concurrent processing of the same file path.
     private var processingPaths = Set<String>()
@@ -140,6 +144,17 @@ final class UsbHttpServer: ObservableObject {
                 if pending == 0 {
                     if !self.batchRunning {
                         self.batchActive = false
+                        // Nothing is pending and no upload is in flight: collapse the
+                        // denominator onto the imported count so a failed/skipped file
+                        // can never leave the screen stuck below 100%.
+                        if !self.isReceivingUpload {
+                            self.batchTotal = self.batchImported
+                            let imported = self.batchImported
+                            DispatchQueue.main.async {
+                                self.importedCount = imported
+                                self.totalCount = imported
+                            }
+                        }
                     }
                     self.publishScanState(false)
                     return
@@ -354,6 +369,9 @@ final class UsbHttpServer: ObservableObject {
                 self.batchTotal = max(self.batchTotal, self.batchImported + pending)
                 if pending == 0 {
                     self.batchActive = false
+                    // Completed batch with nothing pending: make the progress read 100%
+                    // instead of freezing on a failed/skipped file.
+                    self.batchTotal = self.batchImported
                 }
                 self.publishScanState(pending > 0)
                 let imported = self.batchImported
@@ -406,6 +424,9 @@ final class UsbHttpServer: ObservableObject {
                         }
                     } else {
                         self.failedPaths[url.path] = Date()
+                        // A failed file leaves the pending set; drop it from the
+                        // denominator too so progress does not freeze mid-way.
+                        self.batchTotal = max(self.batchImported, self.batchTotal - 1)
                         let imported = self.batchImported
                         let total = max(self.batchTotal, imported)
                         DispatchQueue.main.async {
@@ -489,6 +510,24 @@ final class UsbHttpServer: ObservableObject {
                         // sample is accurate even after a long idle period.
                         self.httpSpeedWindowStart = Date()
                         self.httpSpeedWindowBytes = 0
+                        if target.hasPrefix("/import") && expLen > 0 {
+                            DispatchQueue.main.async {
+                                // Count the in-flight upload immediately so the halo,
+                                // live MB/s and remaining counter appear while bytes
+                                // are still streaming (not only after the body ends).
+                                if !self.uploadCounted {
+                                    self.uploadCounted = true
+                                    self.isReceivingUpload = true
+                                    self.batchActive = true
+                                    if self.batchStartedAt == nil {
+                                        self.batchStartedAt = Date()
+                                    }
+                                    self.totalCount += 1
+                                    self.batchTotal = max(self.batchTotal, self.totalCount)
+                                    self.statusText = "Importing \(self.importedCount) / \(self.totalCount)"
+                                }
+                            }
+                        }
                         let remainder = hBuf.subdata(in: range.upperBound..<hBuf.count)
                         if !remainder.isEmpty {
                             try? fh?.write(remainder)
@@ -515,6 +554,14 @@ final class UsbHttpServer: ObservableObject {
             } else {
                 try? fh?.close()
                 if let u = tUrl { try? FileManager.default.removeItem(at: u) }
+                DispatchQueue.main.async {
+                    if self.uploadCounted {
+                        self.uploadCounted = false
+                        self.totalCount = max(self.importedCount, self.totalCount - 1)
+                        self.batchTotal = max(self.batchImported, self.batchTotal - 1)
+                    }
+                    self.isReceivingUpload = false
+                }
                 conn.cancel()
             }
         }
@@ -586,8 +633,15 @@ final class UsbHttpServer: ObservableObject {
             DispatchQueue.main.async {
                 if self.batchStartedAt == nil { self.batchStartedAt = Date() }
                 self.batchActive = true
-                self.totalCount += 1
-                self.batchTotal = max(self.batchTotal, self.totalCount)
+                // Normally counted when the body started streaming; keep a
+                // zero-length upload from breaking the totals.
+                if !self.uploadCounted {
+                    self.uploadCounted = true
+                    self.totalCount += 1
+                    self.batchTotal = max(self.batchTotal, self.totalCount)
+                }
+                // Body fully received: stop the live transfer state, saving begins.
+                self.isReceivingUpload = false
                 self.statusText = "Importing \(self.importedCount) / \(self.totalCount)"
             }
             saveMedia(fileURL: fileUrl, albumName: albumName) { ok, msg in
@@ -596,9 +650,18 @@ final class UsbHttpServer: ObservableObject {
                     if ok {
                         self.importedCount += 1
                         self.batchImported = max(self.batchImported, self.importedCount)
+                        self.totalCount = max(self.totalCount, self.importedCount)
+                        self.uploadCounted = false
                         self.lastError = ""
                         self.statusText = "Importing \(self.importedCount) / \(self.totalCount)"
                     } else {
+                        if self.uploadCounted {
+                            self.uploadCounted = false
+                            // Drop the failed item from the denominator so the
+                            // screen does not stay stuck below 100%.
+                            self.totalCount = max(self.importedCount, self.totalCount - 1)
+                            self.batchTotal = max(self.batchImported, self.batchTotal - 1)
+                        }
                         self.lastError = msg
                     }
                 }

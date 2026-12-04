@@ -38,6 +38,7 @@ struct DeviceTelemetryView: View {
 
     private var transferring: Bool {
         bridge.isScanning
+            || bridge.isReceivingUpload
             || (bridge.totalCount > 0 && bridge.importedCount < bridge.totalCount)
     }
 
@@ -363,6 +364,7 @@ struct DeviceTelemetryView: View {
                         .minimumScaleFactor(0.7)
                 }
                 .padding(.horizontal, 18)
+                .frame(width: 118)
             }
             .padding(.vertical, 2)
 
@@ -437,6 +439,8 @@ struct DeviceTelemetryView: View {
 /// Flashing concentric halo used as the live status indicator.
 /// Runs on a 60 fps timeline with a 1.4s cadence so it matches the desktop
 /// flash-orb rhythm without relying on implicit `withAnimation` state.
+/// The rings are geometry-clamped so they always hug the progress ring and
+/// never overflow (or get clipped by) the surrounding card/layout.
 private struct FlashHalo: View {
     let color: Color
     var showsCore: Bool = true
@@ -446,22 +450,33 @@ private struct FlashHalo: View {
             let t = context.date.timeIntervalSinceReferenceDate
             let cycle = 1.4
             let phase = (t.truncatingRemainder(dividingBy: cycle)) / cycle
-            ZStack {
-                Circle()
-                    .stroke(color.opacity(0.55 * (1 - phase)), lineWidth: 1.6)
-                    .scaleEffect(CGFloat(0.42 + phase * 0.95))
-                Circle()
-                    .stroke(
-                        color.opacity(0.30 * (1 - phase)),
-                        lineWidth: 1.1
-                    )
-                    .scaleEffect(CGFloat(0.42 + ((phase + 0.45).truncatingRemainder(dividingBy: 1)) * 0.95))
-                if showsCore {
+            GeometryReader { geo in
+                let side = min(geo.size.width, geo.size.height)
+                let base = side * 0.72
+                let pulse = CGFloat(0.90 + phase * 0.38)
+                let pulse2 = CGFloat(
+                    0.90 + ((phase + 0.45).truncatingRemainder(dividingBy: 1)) * 0.38
+                )
+                ZStack {
                     Circle()
-                        .fill(color)
-                        .frame(width: 5, height: 5)
-                        .shadow(color: color.opacity(0.9), radius: 3)
+                        .stroke(color.opacity(0.55 * (1 - phase)), lineWidth: max(1.0, side * 0.011))
+                        .frame(width: base, height: base)
+                        .scaleEffect(pulse)
+                    Circle()
+                        .stroke(
+                            color.opacity(0.30 * (1 - phase)),
+                            lineWidth: max(0.8, side * 0.007)
+                        )
+                        .frame(width: base, height: base)
+                        .scaleEffect(pulse2)
+                    if showsCore {
+                        Circle()
+                            .fill(color)
+                            .frame(width: max(4, side * 0.035), height: max(4, side * 0.035))
+                            .shadow(color: color.opacity(0.9), radius: 3)
+                    }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
         }
     }
