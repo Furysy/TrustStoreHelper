@@ -37,6 +37,9 @@ final class UsbHttpServer: ObservableObject {
     /// Byte accounting for the live MB/s readout on the companion screen.
     private var batchBytesDone: Int64 = 0
     private var batchStartedAt: Date?
+    /// Throttled live-throughput sampling for the USB HTTP bridge.
+    private var httpSpeedWindowStart = Date()
+    private var httpSpeedWindowBytes: Int64 = 0
 
     private static let mediaExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff",
@@ -67,6 +70,11 @@ final class UsbHttpServer: ObservableObject {
         do {
             // Bind strictly to IPv4 loopback so only Apple usbmuxd / iproxy USB forwarding can reach :8765
             let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+                tcp.noDelay = true
+                tcp.connectionTimeout = 15
+            }
             params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
             listener = try NWListener(using: params)
             listener?.stateUpdateHandler = { state in
@@ -140,11 +148,14 @@ final class UsbHttpServer: ObservableObject {
                 if !self.batchActive {
                     self.batchActive = true
                     self.batchImported = 0
+                    self.batchTotal = 0
                     self.batchBytesDone = 0
                     self.batchStartedAt = Date()
                     DispatchQueue.main.async { self.transferBytesPerSecond = 0 }
                 }
-                self.batchTotal = self.batchImported + pending
+                // Never let the denominator shrink while files are still landing;
+                // `max` keeps "من 1" from getting stuck on multi-file batches.
+                self.batchTotal = max(self.batchTotal, self.batchImported + pending)
                 let imported = self.batchImported
                 let total = self.batchTotal
                 DispatchQueue.main.async {
@@ -340,7 +351,7 @@ final class UsbHttpServer: ObservableObject {
                 guard let self = self else { return }
                 self.batchRunning = false
                 let pending = self.collectPendingMedia().count + self.collectStagingMediaPaths().count
-                self.batchTotal = self.batchImported + pending
+                self.batchTotal = max(self.batchTotal, self.batchImported + pending)
                 if pending == 0 {
                     self.batchActive = false
                 }
@@ -450,7 +461,7 @@ final class UsbHttpServer: ObservableObject {
         hdrStr: String,
         firstLine: String
     ) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024 * 1024) { data, _, isComplete, _ in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4 * 1024 * 1024) { data, _, isComplete, _ in
             var hBuf = hdrBuffer
             var fh = bodyFile
             var tUrl = tmpUrl
@@ -478,12 +489,14 @@ final class UsbHttpServer: ObservableObject {
                         if !remainder.isEmpty {
                             try? fh?.write(remainder)
                             writLen += Int64(remainder.count)
+                            self.noteUploadProgress(bytes: Int64(remainder.count))
                         }
                         hBuf.removeAll(keepingCapacity: false)
                     }
                 } else {
                     try? fh?.write(chunk)
                     writLen += Int64(chunk.count)
+                    self.noteUploadProgress(bytes: Int64(chunk.count))
                 }
             }
 
@@ -500,6 +513,20 @@ final class UsbHttpServer: ObservableObject {
                 if let u = tUrl { try? FileManager.default.removeItem(at: u) }
                 conn.cancel()
             }
+        }
+    }
+
+    /// Aggregates incoming bytes into a 4 Hz live MB/s readout without spamming
+    /// the main thread on every 4 MB chunk.
+    private func noteUploadProgress(bytes: Int64) {
+        httpSpeedWindowBytes += bytes
+        let elapsed = Date().timeIntervalSince(httpSpeedWindowStart)
+        guard elapsed >= 0.25 else { return }
+        let speed = Double(httpSpeedWindowBytes) / elapsed
+        httpSpeedWindowBytes = 0
+        httpSpeedWindowStart = Date()
+        DispatchQueue.main.async {
+            self.transferBytesPerSecond = speed
         }
     }
 
@@ -553,7 +580,10 @@ final class UsbHttpServer: ObservableObject {
         if target.hasPrefix("/import"), let fileUrl = tmpFileUrl {
             let albumName = queryParam(target, key: "album")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             DispatchQueue.main.async {
+                if self.batchStartedAt == nil { self.batchStartedAt = Date() }
+                self.batchActive = true
                 self.totalCount += 1
+                self.batchTotal = max(self.batchTotal, self.totalCount)
                 self.statusText = "Importing \(self.importedCount) / \(self.totalCount)"
             }
             saveMedia(fileURL: fileUrl, albumName: albumName) { ok, msg in
@@ -561,6 +591,7 @@ final class UsbHttpServer: ObservableObject {
                 DispatchQueue.main.async {
                     if ok {
                         self.importedCount += 1
+                        self.batchImported = max(self.batchImported, self.importedCount)
                         self.lastError = ""
                         self.statusText = "Importing \(self.importedCount) / \(self.totalCount)"
                     } else {

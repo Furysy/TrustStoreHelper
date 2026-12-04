@@ -7,7 +7,7 @@ import UIKit
 /// Three surface states, packed into one screen with no long scrolling:
 ///   1. Photos permission request.
 ///   2. Idle / ready (brand mark + status badge + manual sync).
-///   3. Active transfer (progress ring, X of Y, live MB/s).
+///   3. Active transfer (flashing progress halo, transferred / total, live MB/s).
 struct DeviceTelemetryView: View {
     @ObservedObject var bridge: UsbHttpServer
 
@@ -66,6 +66,13 @@ struct DeviceTelemetryView: View {
         return transferring ? "جاري النقل" : "متصل وجاهز"
     }
 
+    private var friendlyStatus: String {
+        if bridge.totalCount > 0 && bridge.importedCount > 0 {
+            return "تم استيراد \(bridge.importedCount) من \(bridge.totalCount)"
+        }
+        return "بانتظار الملفات الجديدة من الكمبيوتر"
+    }
+
     var body: some View {
         ZStack {
             LinearGradient(
@@ -86,6 +93,7 @@ struct DeviceTelemetryView: View {
             .padding(.top, 10)
             .padding(.bottom, 16)
         }
+        .environment(\.layoutDirection, .rightToLeft)
         .preferredColorScheme(.dark)
     }
 
@@ -97,26 +105,32 @@ struct DeviceTelemetryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("TRUST STORE")
                     .font(.system(size: 17, weight: .heavy, design: .rounded))
-                    .tracking(1.4)
+                    .tracking(1.2)
                     .foregroundColor(.white)
-                Text("iOS Companion · USB Bridge")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text("التطبيق المساعد · USB")
                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            Spacer(minLength: 8)
+            .environment(\.layoutDirection, .rightToLeft)
+            .layoutPriority(1)
+            Spacer(minLength: 6)
             statusBadge
         }
     }
 
     private var statusBadge: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-                .shadow(color: statusColor.opacity(0.8), radius: 4)
+            FlashHalo(color: statusColor)
+                .frame(width: 14, height: 14)
             Text(statusLabel)
                 .font(.system(size: 10.5, weight: .bold, design: .rounded))
                 .foregroundColor(statusColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -125,6 +139,7 @@ struct DeviceTelemetryView: View {
             Capsule().stroke(statusColor.opacity(0.35), lineWidth: 1)
         )
         .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func brandMark(size: CGFloat) -> some View {
@@ -186,6 +201,8 @@ struct DeviceTelemetryView: View {
                 .font(.system(size: 17, weight: .heavy, design: .rounded))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
 
             Text(
                 permissionDenied
@@ -228,12 +245,16 @@ struct DeviceTelemetryView: View {
             Text("جاهز للاستيراد")
                 .font(.system(size: 18, weight: .heavy, design: .rounded))
                 .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
 
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 11, weight: .bold))
-                Text("USB Bridge Active")
+                Text("الاتصال جاهز")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundColor(success)
             .padding(.horizontal, 11)
@@ -241,11 +262,12 @@ struct DeviceTelemetryView: View {
             .background(success.opacity(0.12))
             .clipShape(Capsule())
 
-            Text(bridge.statusText)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            Text(friendlyStatus)
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(0.5))
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
+                .minimumScaleFactor(0.85)
 
             Button {
                 bridge.scanAndImportPendingFiles()
@@ -255,6 +277,8 @@ struct DeviceTelemetryView: View {
                         .font(.system(size: 12, weight: .bold))
                     Text("مزامنة واستيراد الآن")
                         .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .foregroundColor(brand)
                 .frame(maxWidth: .infinity)
@@ -274,25 +298,34 @@ struct DeviceTelemetryView: View {
     private var transferCard: some View {
         VStack(spacing: 16) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("جاري استيراد الوسائط")
-                        .font(.system(size: 15.5, weight: .heavy, design: .rounded))
-                        .foregroundColor(.white)
-                    Text("يتم الحفظ في ألبوم الكاميرا")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundColor(.white.opacity(0.55))
+                HStack(spacing: 8) {
+                    FlashHalo(color: brand)
+                        .frame(width: 16, height: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("جاري استيراد الوسائط")
+                            .font(.system(size: 15.5, weight: .heavy, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text("يتم الحفظ في ألبوم الكاميرا")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundColor(.white.opacity(0.55))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
                 }
-                Spacer()
-                Text("\(Int((progress * 100).rounded()))%")
-                    .font(.system(size: 22, weight: .black, design: .rounded))
-                    .monospacedDigit()
+                Spacer(minLength: 6)
+                Text(statusLabel)
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .foregroundColor(brand)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
 
             ZStack {
                 Circle()
                     .stroke(surfaceHigh, lineWidth: 11)
-                    .frame(width: 140, height: 140)
+                    .frame(width: 150, height: 150)
                 Circle()
                     .trim(from: 0, to: max(progress, 0.015))
                     .stroke(
@@ -303,18 +336,29 @@ struct DeviceTelemetryView: View {
                         style: StrokeStyle(lineWidth: 11, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
-                    .frame(width: 140, height: 140)
+                    .frame(width: 150, height: 150)
                     .shadow(color: brand.opacity(0.4), radius: 8)
-                VStack(spacing: 1) {
-                    Text("\(bridge.importedCount)")
-                        .font(.system(size: 30, weight: .black, design: .rounded))
+                    .animation(.easeOut(duration: 0.35), value: progress)
+
+                VStack(spacing: 2) {
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 34, weight: .black, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.white)
-                    Text("من \(bridge.totalCount)")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text("المنقول / الكلي")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                    Text("\(bridge.importedCount) / \(bridge.totalCount)")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(.white.opacity(0.5))
+                        .foregroundColor(brand)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
+                .padding(.horizontal, 18)
             }
             .padding(.vertical, 2)
 
@@ -322,7 +366,7 @@ struct DeviceTelemetryView: View {
                 metricTile(
                     icon: "speedometer",
                     label: "السرعة",
-                    value: String(format: "%.1f MB/s", speedMBps)
+                    value: speedMBps > 0.05 ? String(format: "%.1f MB/s", speedMBps) : "—"
                 )
                 metricTile(
                     icon: "clock.arrow.circlepath",
@@ -350,10 +394,13 @@ struct DeviceTelemetryView: View {
                 Text(label)
                     .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .foregroundColor(.white.opacity(0.45))
+                    .lineLimit(1)
                 Text(value)
                     .font(.system(size: 12, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             Spacer(minLength: 0)
         }
@@ -366,28 +413,49 @@ struct DeviceTelemetryView: View {
     // MARK: - Footer
 
     private var footer: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: "iphone")
-                    .font(.system(size: 9.5, weight: .bold))
-                Text(UIDevice.current.name)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-            }
-            HStack(spacing: 6) {
-                Text("رمز الاقتران")
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                Text(bridge.pairingToken)
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .textSelection(.enabled)
-                Spacer(minLength: 0)
-            }
+        HStack(spacing: 6) {
+            Image(systemName: "iphone")
+                .font(.system(size: 9.5, weight: .bold))
+            Text(UIDevice.current.name)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
+            Text("\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+                .environment(\.layoutDirection, .leftToRight)
         }
         .foregroundColor(.white.opacity(0.38))
+    }
+}
+
+/// Flashing concentric halo used as the live status indicator.
+/// Runs on a 60 fps timeline with a 1.4s cadence so it matches the desktop
+/// flash-orb rhythm without relying on implicit `withAnimation` state.
+private struct FlashHalo: View {
+    let color: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let cycle = 1.4
+            let phase = (t.truncatingRemainder(dividingBy: cycle)) / cycle
+            ZStack {
+                Circle()
+                    .stroke(color.opacity(0.55 * (1 - phase)), lineWidth: 1.6)
+                    .scaleEffect(CGFloat(0.42 + phase * 0.95))
+                Circle()
+                    .stroke(
+                        color.opacity(0.30 * (1 - phase)),
+                        lineWidth: 1.1
+                    )
+                    .scaleEffect(CGFloat(0.42 + ((phase + 0.45).truncatingRemainder(dividingBy: 1)) * 0.95))
+                Circle()
+                    .fill(color)
+                    .frame(width: 5, height: 5)
+                    .shadow(color: color.opacity(0.9), radius: 3)
+            }
+        }
     }
 }
