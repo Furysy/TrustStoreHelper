@@ -8,7 +8,7 @@
     <key>CFBundleName</key><string>TRUST STORE Companion</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>3.0.0</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>NSPhotoLibraryUsageDescription</key><string>Needed to import and sync photos with TRUST STORE desktop over USB.</string>
     <key>NSPhotoLibraryAddUsageDescription</key><string>Needed to save photos transferred from TRUST STORE desktop.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Needed to communicate with TRUST STORE desktop over USB iproxy/Wi-Fi.</string>

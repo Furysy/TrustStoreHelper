@@ -436,11 +436,17 @@ struct DeviceTelemetryView: View {
     }
 }
 
-/// Flashing concentric halo used as the live status indicator.
-/// Runs on a 60 fps timeline with a 1.4s cadence so it matches the desktop
-/// flash-orb rhythm without relying on implicit `withAnimation` state.
-/// The rings are geometry-clamped so they always hug the progress ring and
-/// never overflow (or get clipped by) the surrounding card/layout.
+/// Exact SwiftUI port of the desktop tool's flashing halo (`ApplePairingOrb`).
+///
+/// The WebGL orb renders a Fibonacci-sphere dot shell (3,400 points, `bandJitter`
+/// 0.72 + i·73 % 100 / 310), rotates it on Y then X, breathes it with
+/// `1 + 0.025·sin(t·2 + seed·2π)`, projects with `1 / (2.55 − z·0.72)` and
+/// `·1.48`, and grades each dot by depth (`alpha = 0.22…0.96`, `dotSize =
+/// 2.1 + depth·3.1`) through the blue → cyan → ice-white gradient with additive
+/// glow. This view reproduces that geometry, palette, dot spacing, and the
+/// fixed radial readability scrim, on a 60 fps timeline with the 1.4s flash
+/// cadence. Depth bands are filled as batched paths so the orb stays at 60 fps
+/// on device.
 private struct FlashHalo: View {
     let color: Color
     var showsCore: Bool = true
@@ -450,34 +456,231 @@ private struct FlashHalo: View {
             let t = context.date.timeIntervalSinceReferenceDate
             let cycle = 1.4
             let phase = (t.truncatingRemainder(dividingBy: cycle)) / cycle
-            GeometryReader { geo in
-                let side = min(geo.size.width, geo.size.height)
-                let base = side * 0.72
-                let pulse = CGFloat(0.90 + phase * 0.38)
-                let pulse2 = CGFloat(
-                    0.90 + ((phase + 0.45).truncatingRemainder(dividingBy: 1)) * 0.38
-                )
-                ZStack {
-                    Circle()
-                        .stroke(color.opacity(0.55 * (1 - phase)), lineWidth: max(1.0, side * 0.011))
-                        .frame(width: base, height: base)
-                        .scaleEffect(pulse)
-                    Circle()
-                        .stroke(
-                            color.opacity(0.30 * (1 - phase)),
-                            lineWidth: max(0.8, side * 0.007)
-                        )
-                        .frame(width: base, height: base)
-                        .scaleEffect(pulse2)
-                    if showsCore {
-                        Circle()
-                            .fill(color)
-                            .frame(width: max(4, side * 0.035), height: max(4, side * 0.035))
-                            .shadow(color: color.opacity(0.9), radius: 3)
-                    }
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
+            // 1.4s glow cadence (desktop flash rhythm), 0.80…1.00 brightness.
+            let flash = 0.80 + 0.20 * sin(phase * 2 * .pi)
+            Canvas(opaque: false, rendersAsynchronously: true) { ctx, size in
+                HaloOrb.draw(color: color, showsCore: showsCore, in: &ctx, size: size,
+                             time: t, flash: flash)
             }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Shared geometry/rendering for the ported desktop orb.
+private enum HaloOrb {
+    struct Particle {
+        let x: Double
+        let y: Double
+        let z: Double
+        let seedX: Double
+        let seedY: Double
+    }
+
+    /// Desktop reference size (px) used to scale dot sizes and the scrim inset.
+    private static let referenceSize = 272.0
+    private static let bandCount = 8
+
+    static let full: [Particle] = make(3400)
+    static let compact: [Particle] = make(620)
+
+    private static func make(_ count: Int) -> [Particle] {
+        var out: [Particle] = []
+        out.reserveCapacity(count)
+        let golden = Double.pi * (3 - 5.0.squareRoot())
+        for i in 0..<count {
+            let y = 1 - (Double(i) / Double(count - 1)) * 2
+            let radiusAtY = max(0, 1 - y * y).squareRoot()
+            let theta = golden * Double(i)
+            let bandJitter = 0.72 + Double((i * 73) % 100) / 310.0
+            out.append(
+                Particle(
+                    x: cos(theta) * radiusAtY * bandJitter,
+                    y: y * bandJitter,
+                    z: sin(theta) * radiusAtY * bandJitter,
+                    seedX: Double((i * 199) % 1000) / 1000.0,
+                    seedY: Double((i * 577) % 1000) / 1000.0
+                )
+            )
+        }
+        return out
+    }
+
+    private static func components(_ color: Color) -> (Double, Double, Double) {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (Double(r), Double(g), Double(b))
+    }
+
+    private static func lerp(
+        _ a: (Double, Double, Double),
+        _ b: (Double, Double, Double),
+        _ t: Double
+    ) -> Color {
+        let k = min(1, max(0, t))
+        return Color(
+            red: a.0 + (b.0 - a.0) * k,
+            green: a.1 + (b.1 - a.1) * k,
+            blue: a.2 + (b.2 - a.2) * k
+        )
+    }
+
+    /// Same palette ramp as the shader: deep `colBlue` → caller colour → ice white.
+    private static func gradientColor(base: (Double, Double, Double), depth: Double) -> Color {
+        let blue = (0.161, 0.475, 1.0)   // #2979FF
+        let ice = (0.95, 0.98, 1.0)      // Ice White spark
+        let deep = (base.0 * 0.45 + blue.0 * 0.55,
+                    base.1 * 0.45 + blue.1 * 0.55,
+                    base.2 * 0.45 + blue.2 * 0.55)
+        let mix = 0.35 + 0.65 * depth
+        if mix < 0.75 {
+            return lerp(deep, base, mix / 0.75)
+        }
+        return lerp(base, ice, (mix - 0.75) / 0.25)
+    }
+
+    static func draw(
+        color: Color,
+        showsCore: Bool,
+        in ctx: inout GraphicsContext,
+        size: CGSize,
+        time: Double,
+        flash: Double
+    ) {
+        let side = min(size.width, size.height)
+        guard side > 0 else { return }
+        let scale = side / referenceSize
+        let cx = size.width / 2
+        let cy = size.height / 2
+        let points = side < 60 ? compact : full
+        let base = components(color)
+
+        // Desktop orbit: 0.85 rad/s while active, plus the shader's 0.45 tilt.
+        let angle = time * 0.85
+        let tilt = time * (0.85 * 0.45)
+        let cY = cos(angle)
+        let sY = sin(angle)
+        let cX = cos(tilt * 0.3)
+        let sX = sin(tilt * 0.3)
+
+        var paths = [Path](repeating: Path(), count: bandCount)
+        var glowPaths = [Path](repeating: Path(), count: bandCount)
+        var bright = Path()
+
+        for p in points {
+            let x1 = p.x * cY - p.z * sY
+            let z1 = p.x * sY + p.z * cY
+            var x = x1
+            var y = p.y * cX - z1 * sX
+            var z = p.y * sX + z1 * cX
+
+            // Organic swirl (shader swirlAmp 0.14 while flashing).
+            x += sin(time * 0.9 + p.seedX * 2 * .pi) * 0.07
+            y += cos(time * 0.75 + p.seedY * 2 * .pi) * 0.07
+
+            let breathe = 1 + 0.025 * sin(time * 2 + p.seedX * 2 * .pi)
+            x *= breathe
+            y *= breathe
+            z *= breathe
+
+            // Keep the centre hollow so the stats stay crisp.
+            let xyLen = (x * x + y * y).squareRoot()
+            if xyLen < 0.32, abs(z) > 0.2 {
+                x *= 1.15
+                y *= 1.15
+            }
+
+            let persp = 1 / (2.55 - z * 0.72)
+            let sx = cx + CGFloat(x * persp * 1.48) * side * 0.5
+            let sy = cy + CGFloat(y * persp * 1.48) * side * 0.5
+            let depth = min(1, max(0, (z + 1.2) * 0.42))
+            let band = min(bandCount - 1, Int(depth * Double(bandCount)))
+            let dot = max(0.5, (2.1 + depth * 3.1) * scale * 0.5)
+            let rect = CGRect(x: sx - dot / 2, y: sy - dot / 2, width: dot, height: dot)
+            paths[band].addEllipse(in: rect)
+            // Soft glow layer under every dot (shader: smoothstep radial falloff).
+            let halo = dot * 2.2
+            glowPaths[band].addEllipse(
+                in: CGRect(x: sx - halo / 2, y: sy - halo / 2, width: halo, height: halo)
+            )
+            if depth > 0.82 {
+                // Bright ice-white sparks, same subset the shader tints to white.
+                let spark = dot * 1.9
+                bright.addEllipse(
+                    in: CGRect(x: sx - spark / 2, y: sy - spark / 2, width: spark, height: spark)
+                )
+            }
+        }
+
+        ctx.blendMode = .plusLighter
+        // Outer bloom layer hugging the shell.
+        let bloomInset = side * 0.14
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: bloomInset, y: bloomInset,
+                                   width: side - bloomInset * 2, height: side - bloomInset * 2)),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: color.opacity(0.00), location: 0.00),
+                    .init(color: color.opacity(0.10 * flash), location: 0.55),
+                    .init(color: color.opacity(0.22 * flash), location: 0.86),
+                    .init(color: color.opacity(0.00), location: 1.00),
+                ]),
+                center: CGPoint(x: cx, y: cy),
+                startRadius: 0,
+                endRadius: (side - bloomInset * 2) / 2
+            )
+        )
+
+        for band in 0..<bandCount {
+            let d = Double(band) / Double(max(1, bandCount - 1))
+            let alpha = (0.22 + 0.74 * pow(d, 1.25)) * flash
+            if !glowPaths[band].isEmpty {
+                ctx.fill(
+                    glowPaths[band],
+                    with: .color(gradientColor(base: base, depth: d).opacity(alpha * 0.30))
+                )
+            }
+            guard !paths[band].isEmpty else { continue }
+            ctx.fill(paths[band], with: .color(gradientColor(base: base, depth: d).opacity(alpha)))
+        }
+        if !bright.isEmpty {
+            ctx.fill(bright, with: .color(Color(red: 0.95, green: 0.98, blue: 1.0)
+                .opacity(0.55 * flash)))
+        }
+        ctx.blendMode = .normal
+
+        // Fixed radial readability scrim (desktop: inset-8, 0.68 → 0.38 → 0).
+        if side >= 60 {
+            let inset = side * 0.118
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: inset, y: inset,
+                                       width: side - inset * 2, height: side - inset * 2)),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.68),
+                              location: 0.00),
+                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.38),
+                              location: 0.54),
+                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.00),
+                              location: 0.82),
+                    ]),
+                    center: CGPoint(x: cx, y: cy),
+                    startRadius: 0,
+                    endRadius: (side - inset * 2) / 2
+                )
+            )
+        }
+
+        if showsCore {
+            let core = max(1.2, side * 0.05)
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: cx - core, y: cy - core,
+                                       width: core * 2, height: core * 2)),
+                with: .color(color.opacity(flash))
+            )
         }
     }
 }
