@@ -248,10 +248,10 @@ struct DeviceTelemetryView: View {
     private var readyCard: some View {
         VStack(spacing: 14) {
             ZStack {
-                // The halo never sleeps: idle keeps the relaxed baseline loop.
+                // The halo never sleeps and now owns the centre: the TS mark was
+                // covering the particle shell, so idle shows the bare orb only.
                 FlashHalo(color: success, activity: 0)
                     .frame(width: 150, height: 150)
-                brandMark(size: 88)
             }
             .frame(width: 150, height: 150)
             .padding(.top, 0)
@@ -476,7 +476,7 @@ private struct FlashHalo: View {
     var activity: Double = 0
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let a = min(1, max(0, activity))
             // Idle 1.4s breathing loop; active tightens toward 0.8s.
@@ -484,7 +484,9 @@ private struct FlashHalo: View {
             let phase = (t.truncatingRemainder(dividingBy: cycle)) / cycle
             // Always-on glow, 0.80…1.00 brightness, faster while transferring.
             let flash = 0.80 + 0.20 * sin(phase * 2 * .pi)
-            Canvas(opaque: false, rendersAsynchronously: true) { ctx, size in
+            // Synchronous drawing keeps every 60 fps frame in step with the
+            // display instead of being coalesced by the async rasteriser.
+            Canvas(opaque: false, rendersAsynchronously: false) { ctx, size in
                 HaloOrb.draw(color: color, showsCore: showsCore, in: &ctx, size: size,
                              time: t, flash: flash, activity: a)
             }
