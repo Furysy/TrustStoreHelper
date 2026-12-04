@@ -485,6 +485,10 @@ final class UsbHttpServer: ObservableObject {
                         FileManager.default.createFile(atPath: url.path, contents: nil)
                         fh = try? FileHandle(forWritingTo: url)
                         tUrl = url
+                        // Fresh throughput window per upload so the first MB/s
+                        // sample is accurate even after a long idle period.
+                        self.httpSpeedWindowStart = Date()
+                        self.httpSpeedWindowBytes = 0
                         let remainder = hBuf.subdata(in: range.upperBound..<hBuf.count)
                         if !remainder.isEmpty {
                             try? fh?.write(remainder)
