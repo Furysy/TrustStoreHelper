@@ -670,9 +670,48 @@ final class UsbHttpServer: ObservableObject {
             }
             return
         }
+        if target.hasPrefix("/delete") {
+            let filename = queryParam(target, key: "filename") ?? ""
+            deleteMedia(filename: filename) { count, msg in
+                let json = "{\"ok\":\(count > 0),\"deleted\":\(count),\"message\":\(self.jsonString(msg))}"
+                self.sendJson(conn: conn, status: count > 0 ? "200 OK" : "404 Not Found", json: json)
+            }
+            return
+        }
         if let u = tmpFileUrl { try? FileManager.default.removeItem(at: u) }
         let info = "{\"ok\":true,\"version\":\"3.0.0\",\"device\":\(jsonString(UIDevice.current.name)),\"ios\":\(jsonString(UIDevice.current.systemVersion)),\"acceptEnabled\":\(sessionActive)}"
         sendJson(conn: conn, status: "200 OK", json: info)
+    }
+
+    /// Deletes the PhotoKit asset whose original filename matches, so the stock
+    /// Photos library database is updated alongside the removed AFC file.
+    private func deleteMedia(filename: String, done: @escaping (Int, String) -> Void) {
+        let wanted = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !wanted.isEmpty else {
+            done(0, "Missing filename")
+            return
+        }
+        let fetch = PHAsset.fetchAssets(with: nil)
+        var targets: [PHAsset] = []
+        fetch.enumerateObjects { asset, _, _ in
+            let resources = PHAssetResource.assetResources(for: asset)
+            if resources.contains(where: { $0.originalFilename.lowercased() == wanted }) {
+                targets.append(asset)
+            }
+        }
+        guard !targets.isEmpty else {
+            done(0, "No matching photo-library asset")
+            return
+        }
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(targets as NSArray)
+        }) { ok, err in
+            if ok {
+                done(targets.count, "Deleted \(targets.count) asset(s)")
+            } else {
+                done(0, err?.localizedDescription ?? "Failed to delete photo-library assets")
+            }
+        }
     }
 
     private func saveMedia(fileURL: URL, albumName: String, done: @escaping (Bool, String) -> Void) {

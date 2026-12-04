@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import QuartzCore
 
 /// M3-inspired companion screen adapted to iOS.
 ///
@@ -10,17 +11,18 @@ import UIKit
 ///   3. Active transfer (flashing progress halo, transferred / total, live MB/s).
 struct DeviceTelemetryView: View {
     @ObservedObject var bridge: UsbHttpServer
+    @StateObject private var progressAnimator = SmoothProgressAnimator()
 
-    // Trust Store brand palette (dark M3 tonal surfaces).
-    private let bgTop = Color(red: 0.03, green: 0.05, blue: 0.09)
-    private let bgBottom = Color(red: 0.05, green: 0.09, blue: 0.15)
-    private let surface = Color(red: 0.08, green: 0.11, blue: 0.17)
-    private let surfaceHigh = Color(red: 0.12, green: 0.16, blue: 0.24)
-    private let outline = Color.white.opacity(0.08)
-    private let brand = Color(red: 0.13, green: 0.83, blue: 0.93)
-    private let brandDeep = Color(red: 0.24, green: 0.52, blue: 0.96)
-    private let success = Color(red: 0.20, green: 0.83, blue: 0.60)
-    private let warning = Color(red: 0.98, green: 0.75, blue: 0.27)
+    // Trust Store brand palette (Material 3 dark + gold tonal surfaces).
+    private let bgTop = Color(red: 0.043, green: 0.035, blue: 0.024)
+    private let bgBottom = Color(red: 0.086, green: 0.067, blue: 0.039)
+    private let surface = Color(red: 0.102, green: 0.086, blue: 0.059)
+    private let surfaceHigh = Color(red: 0.149, green: 0.125, blue: 0.090)
+    private let outline = Color(red: 0.937, green: 0.757, blue: 0.337).opacity(0.16)
+    private let brand = Color(red: 0.937, green: 0.757, blue: 0.337)      // M3 gold
+    private let brandDeep = Color(red: 0.725, green: 0.525, blue: 0.145) // deep amber
+    private let success = Color(red: 0.937, green: 0.757, blue: 0.337)   // gold positive
+    private let warning = Color(red: 1.000, green: 0.720, blue: 0.320)
     private let danger = Color(red: 0.94, green: 0.32, blue: 0.40)
 
     private var permissionNeeded: Bool {
@@ -90,6 +92,15 @@ struct DeviceTelemetryView: View {
             )
             .ignoresSafeArea()
 
+            RadialGradient(
+                colors: [brand.opacity(0.14), brand.opacity(0.04), .clear],
+                center: .top,
+                startRadius: 0,
+                endRadius: 460
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
             VStack(spacing: 16) {
                 header
                 Spacer(minLength: 0)
@@ -108,31 +119,30 @@ struct DeviceTelemetryView: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack(spacing: 12) {
-            brandMark(size: 44)
-            VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                brandMark(size: 44)
                 Text("TRUST STORE")
-                    .font(.system(size: 17, weight: .heavy, design: .rounded))
-                    .tracking(1.2)
+                    .font(.system(size: 21, weight: .heavy, design: .rounded))
+                    .tracking(1.0)
                     .foregroundColor(.white)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text("التطبيق المساعد · USB")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white.opacity(0.55))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .minimumScaleFactor(0.55)
+                    .allowsTightening(true)
+                    .layoutPriority(1)
+                Spacer(minLength: 0)
             }
-            .environment(\.layoutDirection, .rightToLeft)
-            .layoutPriority(1)
-            Spacer(minLength: 6)
-            statusBadge
+            HStack(spacing: 0) {
+                statusBadge
+                Spacer(minLength: 0)
+            }
         }
+        .animation(.easeInOut(duration: 0.45), value: statusLabel)
     }
 
     private var statusBadge: some View {
         HStack(spacing: 6) {
-            FlashHalo(color: statusColor, activity: haloActivity)
+            FlashHalo(color: statusColor, showsCore: false, showsBackdrop: false, activity: haloActivity)
                 .frame(width: 14, height: 14)
             Text(statusLabel)
                 .font(.system(size: 10.5, weight: .bold, design: .rounded))
@@ -162,7 +172,7 @@ struct DeviceTelemetryView: View {
                 )
             Text("TS")
                 .font(.system(size: size * 0.34, weight: .black, design: .rounded))
-                .foregroundColor(Color(red: 0.02, green: 0.07, blue: 0.12))
+                .foregroundColor(Color(red: 0.10, green: 0.07, blue: 0.02))
         }
         .frame(width: size, height: size)
         .shadow(color: brand.opacity(0.35), radius: size * 0.18, y: 4)
@@ -228,7 +238,7 @@ struct DeviceTelemetryView: View {
             } label: {
                 Text(permissionDenied ? "فتح الإعدادات" : "السماح بالوصول إلى الصور")
                     .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 0.03, green: 0.07, blue: 0.12))
+                    .foregroundColor(Color(red: 0.10, green: 0.07, blue: 0.02))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
                     .background(
@@ -248,12 +258,12 @@ struct DeviceTelemetryView: View {
     private var readyCard: some View {
         VStack(spacing: 14) {
             ZStack {
-                // The halo never sleeps and now owns the centre: the TS mark was
-                // covering the particle shell, so idle shows the bare orb only.
-                FlashHalo(color: success, activity: 0)
-                    .frame(width: 150, height: 150)
+                // Free, unbounded halo (no ring / border). The centre stays
+                // empty during standby — no status dot.
+                FlashHalo(color: brand, showsCore: false, showsBackdrop: false, activity: 0)
+                    .frame(width: 168, height: 168)
             }
-            .frame(width: 150, height: 150)
+            .frame(width: 168, height: 168)
             .padding(.top, 0)
 
             Text("جاهز للاستيراد")
@@ -345,7 +355,7 @@ struct DeviceTelemetryView: View {
                     .stroke(surfaceHigh, lineWidth: 11)
                     .frame(width: 150, height: 150)
                 Circle()
-                    .trim(from: 0, to: max(progress, 0.015))
+                    .trim(from: 0, to: max(progressAnimator.value, 0.015))
                     .stroke(
                         AngularGradient(
                             colors: [brand, brandDeep, brand],
@@ -356,10 +366,9 @@ struct DeviceTelemetryView: View {
                     .rotationEffect(.degrees(-90))
                     .frame(width: 150, height: 150)
                     .shadow(color: brand.opacity(0.4), radius: 8)
-                    .animation(.easeOut(duration: 0.35), value: progress)
 
                 VStack(spacing: 0) {
-                    Text(progress >= 0.999 ? "100%" : String(format: "%.1f%%", progress * 100))
+                    Text(progressAnimator.value >= 0.999 ? "100%" : String(format: "%.1f%%", progressAnimator.value * 100))
                         .font(.system(size: 32, weight: .black, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.white)
@@ -411,6 +420,10 @@ struct DeviceTelemetryView: View {
                     .lineLimit(2)
             }
         }
+        .onAppear { progressAnimator.snap(to: progress) }
+        .onChange(of: progress) { newValue in
+            progressAnimator.animate(to: newValue)
+        }
     }
 
     private func metricTile(icon: String, label: String, value: String) -> some View {
@@ -458,6 +471,54 @@ struct DeviceTelemetryView: View {
     }
 }
 
+/// Drives the live percentage + arc with frame-rate exponential smoothing so
+/// the number climbs continuously instead of snapping on every batch update.
+private final class SmoothProgressAnimator: ObservableObject {
+    @Published private(set) var value: Double = 0
+    private var target: Double = 0
+    private var link: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+
+    func snap(to v: Double) {
+        target = min(1, max(0, v))
+        value = target
+        stop()
+    }
+
+    func animate(to v: Double) {
+        target = min(1, max(0, v))
+        guard link == nil else { return }
+        lastTimestamp = CACurrentMediaTime()
+        let l = CADisplayLink(target: self, selector: #selector(step(_:)))
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    @objc private func step(_ l: CADisplayLink) {
+        let now = l.timestamp
+        let dt = max(0.001, now - lastTimestamp)
+        lastTimestamp = now
+        let diff = target - value
+        if abs(diff) < 0.0004 {
+            if value != target { value = target }
+            stop()
+            return
+        }
+        // ~180 ms exponential ease — smooth, continuous, never snapping.
+        let k = 1 - exp(-dt / 0.18)
+        value += diff * k
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    deinit {
+        link?.invalidate()
+    }
+}
+
 /// Exact SwiftUI port of the desktop tool's flashing halo (`ApplePairingOrb`).
 ///
 /// The WebGL orb renders a Fibonacci-sphere dot shell (3,400 points, `bandJitter`
@@ -472,6 +533,9 @@ struct DeviceTelemetryView: View {
 private struct FlashHalo: View {
     let color: Color
     var showsCore: Bool = true
+    /// Draws the dark readability scrim inside the shell. Disable it for the
+    /// unbounded standby halo so no visible circular boundary appears.
+    var showsBackdrop: Bool = true
     /// 0 = idle baseline cadence, 1 = fastest transfer cadence.
     var activity: Double = 0
 
@@ -487,8 +551,8 @@ private struct FlashHalo: View {
             // Synchronous drawing keeps every 60 fps frame in step with the
             // display instead of being coalesced by the async rasteriser.
             Canvas(opaque: false, rendersAsynchronously: false) { ctx, size in
-                HaloOrb.draw(color: color, showsCore: showsCore, in: &ctx, size: size,
-                             time: t, flash: flash, activity: a)
+                HaloOrb.draw(color: color, showsCore: showsCore, showsBackdrop: showsBackdrop,
+                             in: &ctx, size: size, time: t, flash: flash, activity: a)
             }
         }
         .allowsHitTesting(false)
@@ -556,10 +620,11 @@ private enum HaloOrb {
         )
     }
 
-    /// Same palette ramp as the shader: deep `colBlue` → caller colour → ice white.
+    /// Same palette ramp as the shader, retuned to the M3 gold theme:
+    /// deep amber → caller colour → ice-white spark.
     private static func gradientColor(base: (Double, Double, Double), depth: Double) -> Color {
-        let blue = (0.161, 0.475, 1.0)   // #2979FF
-        let ice = (0.95, 0.98, 1.0)      // Ice White spark
+        let blue = (0.360, 0.235, 0.060)  // deep amber
+        let ice = (0.98, 0.94, 0.86)      // warm ice spark
         let deep = (base.0 * 0.45 + blue.0 * 0.55,
                     base.1 * 0.45 + blue.1 * 0.55,
                     base.2 * 0.45 + blue.2 * 0.55)
@@ -573,6 +638,7 @@ private enum HaloOrb {
     static func draw(
         color: Color,
         showsCore: Bool,
+        showsBackdrop: Bool,
         in ctx: inout GraphicsContext,
         size: CGSize,
         time: Double,
@@ -689,18 +755,18 @@ private enum HaloOrb {
         ctx.blendMode = .normal
 
         // Fixed radial readability scrim (desktop: inset-8, 0.68 → 0.38 → 0).
-        if side >= 60 {
+        if showsBackdrop && side >= 60 {
             let inset = side * 0.118
             ctx.fill(
                 Path(ellipseIn: CGRect(x: inset, y: inset,
                                        width: side - inset * 2, height: side - inset * 2)),
                 with: .radialGradient(
                     Gradient(stops: [
-                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.68),
+                        .init(color: Color(red: 0.043, green: 0.035, blue: 0.024).opacity(0.68),
                               location: 0.00),
-                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.38),
+                        .init(color: Color(red: 0.043, green: 0.035, blue: 0.024).opacity(0.38),
                               location: 0.54),
-                        .init(color: Color(red: 0.027, green: 0.043, blue: 0.078).opacity(0.00),
+                        .init(color: Color(red: 0.043, green: 0.035, blue: 0.024).opacity(0.00),
                               location: 0.82),
                     ]),
                     center: CGPoint(x: cx, y: cy),
