@@ -28,6 +28,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Each CI build gets a unique CFBundleVersion derived from the UTC build
+      # time (two numeric components, both within Apple's limits). The desktop
+      # app reads this value from the packaged IPA and re-installs the companion
+      # on any device whose installed build does not match it.
+      - name: Stamp companion build version
+        run: |
+          BUILD_NUMBER="$(date -u +%Y%m%d).$(date -u +%H%M%S)"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" Info.plist
+          echo "COMPANION_BUILD_VERSION=${BUILD_NUMBER}" >> "$GITHUB_ENV"
+          echo "Companion CFBundleVersion=${BUILD_NUMBER}"
+
       - name: Show toolchain
         run: |
           xcode-select -p
@@ -161,6 +172,7 @@ jobs:
               echo "- Signing: **unsigned** — TRUST STORE signs the app with the user's Apple ID during USB install"
             fi
             echo "- Workflow: \`.github/workflows/build-ios-companion.yml\` on \`macos-latest\`"
+            echo "- Companion build: \`${COMPANION_BUILD_VERSION:-unknown}\`"
             echo ""
             echo "### Download & install"
             echo "1. Open this Actions run → **Artifacts** → download **TRUST_STORE_Helper-ipa**."
