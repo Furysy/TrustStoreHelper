@@ -55,6 +55,13 @@ struct DeviceTelemetryView: View {
         bridge.transferBytesPerSecond / (1024 * 1024)
     }
 
+    /// Normalised transfer activity (0…1) that drives the halo cadence:
+    /// idle keeps the relaxed baseline loop, streaming speeds it up and
+    /// saturates around 12 MB/s.
+    private var haloActivity: Double {
+        min(1, max(0, speedMBps / 12))
+    }
+
     private var statusColor: Color {
         if permissionDenied { return danger }
         if permissionNeeded { return warning }
@@ -125,7 +132,7 @@ struct DeviceTelemetryView: View {
 
     private var statusBadge: some View {
         HStack(spacing: 6) {
-            FlashHalo(color: statusColor)
+            FlashHalo(color: statusColor, activity: haloActivity)
                 .frame(width: 14, height: 14)
             Text(statusLabel)
                 .font(.system(size: 10.5, weight: .bold, design: .rounded))
@@ -240,8 +247,14 @@ struct DeviceTelemetryView: View {
 
     private var readyCard: some View {
         VStack(spacing: 14) {
-            brandMark(size: 88)
-                .padding(.top, 4)
+            ZStack {
+                // The halo never sleeps: idle keeps the relaxed baseline loop.
+                FlashHalo(color: success, activity: 0)
+                    .frame(width: 150, height: 150)
+                brandMark(size: 88)
+            }
+            .frame(width: 150, height: 150)
+            .padding(.top, 0)
 
             Text("جاهز للاستيراد")
                 .font(.system(size: 18, weight: .heavy, design: .rounded))
@@ -326,7 +339,7 @@ struct DeviceTelemetryView: View {
             ZStack {
                 // Flashing halo around the live progress arc (same cadence as the
                 // desktop flash orb); the percentage and counters sit inside it.
-                FlashHalo(color: brand, showsCore: false)
+                FlashHalo(color: brand, showsCore: false, activity: haloActivity)
                     .frame(width: 186, height: 186)
                 Circle()
                     .stroke(surfaceHigh, lineWidth: 11)
@@ -345,26 +358,35 @@ struct DeviceTelemetryView: View {
                     .shadow(color: brand.opacity(0.4), radius: 8)
                     .animation(.easeOut(duration: 0.35), value: progress)
 
-                VStack(spacing: 2) {
+                VStack(spacing: 0) {
                     Text(progress >= 0.999 ? "100%" : String(format: "%.1f%%", progress * 100))
-                        .font(.system(size: 34, weight: .black, design: .rounded))
+                        .font(.system(size: 32, weight: .black, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                     Text("المنقول / الكلي")
                         .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(.white.opacity(0.5))
                         .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 5)
                     Text("\(bridge.importedCount) / \(bridge.totalCount)")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(brand)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
+                        .padding(.top, 5)
+                    Text(speedMBps > 0.05 ? String(format: "%.1f MB/s", speedMBps) : "0.0 MB/s")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.white.opacity(0.72))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.top, 4)
                 }
-                .padding(.horizontal, 18)
-                .frame(width: 118)
+                .frame(width: 120)
             }
             .padding(.vertical, 2)
 
@@ -445,22 +467,26 @@ struct DeviceTelemetryView: View {
 /// 2.1 + depth·3.1`) through the blue → cyan → ice-white gradient with additive
 /// glow. This view reproduces that geometry, palette, dot spacing, and the
 /// fixed radial readability scrim, on a 60 fps timeline with the 1.4s flash
-/// cadence. Depth bands are filled as batched paths so the orb stays at 60 fps
-/// on device.
+/// cadence. The orb never stops: `activity` (0…1) accelerates its rotation,
+/// breathing and glow cadence while a transfer is streaming.
 private struct FlashHalo: View {
     let color: Color
     var showsCore: Bool = true
+    /// 0 = idle baseline cadence, 1 = fastest transfer cadence.
+    var activity: Double = 0
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            let cycle = 1.4
+            let a = min(1, max(0, activity))
+            // Idle 1.4s breathing loop; active tightens toward 0.8s.
+            let cycle = 1.4 - 0.6 * a
             let phase = (t.truncatingRemainder(dividingBy: cycle)) / cycle
-            // 1.4s glow cadence (desktop flash rhythm), 0.80…1.00 brightness.
+            // Always-on glow, 0.80…1.00 brightness, faster while transferring.
             let flash = 0.80 + 0.20 * sin(phase * 2 * .pi)
             Canvas(opaque: false, rendersAsynchronously: true) { ctx, size in
                 HaloOrb.draw(color: color, showsCore: showsCore, in: &ctx, size: size,
-                             time: t, flash: flash)
+                             time: t, flash: flash, activity: a)
             }
         }
         .allowsHitTesting(false)
@@ -548,7 +574,8 @@ private enum HaloOrb {
         in ctx: inout GraphicsContext,
         size: CGSize,
         time: Double,
-        flash: Double
+        flash: Double,
+        activity: Double
     ) {
         let side = min(size.width, size.height)
         guard side > 0 else { return }
@@ -557,10 +584,13 @@ private enum HaloOrb {
         let cy = size.height / 2
         let points = side < 60 ? compact : full
         let base = components(color)
+        let a = min(1, max(0, activity))
 
-        // Desktop orbit: 0.85 rad/s while active, plus the shader's 0.45 tilt.
-        let angle = time * 0.85
-        let tilt = time * (0.85 * 0.45)
+        // Idle orbit 0.85 rad/s (desktop rhythm) speeding up to ~3.2 rad/s,
+        // plus the shader's 0.45 tilt.
+        let spin = 0.85 * (1 + 2.75 * a)
+        let angle = time * spin
+        let tilt = time * (spin * 0.45)
         let cY = cos(angle)
         let sY = sin(angle)
         let cX = cos(tilt * 0.3)
@@ -577,11 +607,15 @@ private enum HaloOrb {
             var y = p.y * cX - z1 * sX
             var z = p.y * sX + z1 * cX
 
-            // Organic swirl (shader swirlAmp 0.14 while flashing).
-            x += sin(time * 0.9 + p.seedX * 2 * .pi) * 0.07
-            y += cos(time * 0.75 + p.seedY * 2 * .pi) * 0.07
+            // Organic swirl (shader swirlAmp 0.14 while flashing), livelier
+            // with transfer speed.
+            let swirl = 0.05 + 0.09 * a
+            x += sin(time * (0.9 + 1.6 * a) + p.seedX * 2 * .pi) * swirl
+            y += cos(time * (0.75 + 1.4 * a) + p.seedY * 2 * .pi) * swirl
 
-            let breathe = 1 + 0.025 * sin(time * 2 + p.seedX * 2 * .pi)
+            // Dot pulse breathes faster while data is streaming.
+            let pulseHz = 2 + 6 * a
+            let breathe = 1 + (0.02 + 0.02 * a) * sin(time * pulseHz + p.seedX * 2 * .pi)
             x *= breathe
             y *= breathe
             z *= breathe
