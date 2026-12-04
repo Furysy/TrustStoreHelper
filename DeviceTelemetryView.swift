@@ -323,6 +323,10 @@ struct DeviceTelemetryView: View {
             }
 
             ZStack {
+                // Flashing halo around the live progress arc (same cadence as the
+                // desktop flash orb); the percentage and counters sit inside it.
+                FlashHalo(color: brand, showsCore: false)
+                    .frame(width: 186, height: 186)
                 Circle()
                     .stroke(surfaceHigh, lineWidth: 11)
                     .frame(width: 150, height: 150)
@@ -435,6 +439,7 @@ struct DeviceTelemetryView: View {
 /// flash-orb rhythm without relying on implicit `withAnimation` state.
 private struct FlashHalo: View {
     let color: Color
+    var showsCore: Bool = true
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
@@ -451,10 +456,12 @@ private struct FlashHalo: View {
                         lineWidth: 1.1
                     )
                     .scaleEffect(CGFloat(0.42 + ((phase + 0.45).truncatingRemainder(dividingBy: 1)) * 0.95))
-                Circle()
-                    .fill(color)
-                    .frame(width: 5, height: 5)
-                    .shadow(color: color.opacity(0.9), radius: 3)
+                if showsCore {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5, height: 5)
+                        .shadow(color: color.opacity(0.9), radius: 3)
+                }
             }
         }
     }
