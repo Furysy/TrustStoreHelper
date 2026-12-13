@@ -14,6 +14,9 @@ struct DeviceTelemetryView: View {
     @StateObject private var progressAnimator = SmoothProgressAnimator()
 
     @ObservedObject private var deletion = PhotoDeleteHandler.shared
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var completed = false
     @State private var shimmerStart: Date?
 
     // Trust Store brand palette (Material 3 dark + gold tonal surfaces).
@@ -97,22 +100,37 @@ struct DeviceTelemetryView: View {
             .allowsHitTesting(false)
 
             GeometryReader { bounds in
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 16) {
-                        header
-                        Spacer(minLength: 0)
-                        stateCard
-                        Spacer(minLength: 0)
-                        footer
+                VStack(spacing: 0) {
+                    statusBadge
+                        .padding(.top, bounds.safeAreaInsets.top >= 50 ? 1 : 10)
+                    GeometryReader { content in
+                        ScrollView(showsIndicators: false) {
+                            VStack(spacing: 16) {
+                                header
+                                Spacer(minLength: 0)
+                                stateCard
+                                Spacer(minLength: 0)
+                                footer
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 20)
+                            .frame(minHeight: content.size.height)
+                        }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 20)
-                    .frame(minHeight: bounds.size.height)
                 }
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
         .preferredColorScheme(.dark)
+        .onAppear { deletion.monitorDeletes(phase == .active) }
+        .onChange(of: phase) { deletion.monitorDeletes($0 == .active) }
+        .onDisappear { deletion.monitorDeletes(false) }
+        .task(id: shimmerStart) {
+            completed = shimmerStart != nil
+            guard completed else { return }
+            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+            completed = false
+        }
         .animation(.easeInOut(duration: 0.32), value: deletion.notice)
         .onChange(of: deletion.notice) { notice in
             shimmerStart = notice?.success == true ? Date() : nil
@@ -143,32 +161,40 @@ struct DeviceTelemetryView: View {
                     .layoutPriority(1)
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 0) {
-                statusBadge
-                Spacer(minLength: 0)
-            }
         }
-        .animation(.easeInOut(duration: 0.45), value: statusLabel)
     }
 
     private var statusBadge: some View {
-        HStack(spacing: 6) {
-            FlashHalo(color: statusColor, showsCore: false, showsBackdrop: false, activity: haloActivity)
-                .frame(width: 14, height: 14)
-            Text(statusLabel)
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                .foregroundColor(statusColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+        let deleting = deletion.notice?.busy == true
+        let active = deleting || transferring
+        let done = completed && !active
+        let tint = done ? Color(red: 0.21, green: 0.86, blue: 0.61) : statusColor
+        let importing = bridge.totalCount > 0
+            ? "جاري الاستيراد \(bridge.importedCount) / \(bridge.totalCount)"
+            : "جاري استيراد الملفات..."
+        let label = deleting ? (deletion.notice?.text ?? statusLabel)
+            : transferring ? importing : done ? "تم بنجاح" : statusLabel
+        let icon = deleting ? "trash.fill" : transferring ? "arrow.down.circle.fill"
+            : done ? "checkmark.circle.fill" : permissionNeeded ? "lock.fill" : "link"
+        return HStack(spacing: 7) {
+            Image(systemName: icon)
+            Text(label).lineLimit(1).minimumScaleFactor(0.75)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(statusColor.opacity(0.12))
+        .font(.system(size: 13, weight: .semibold, design: .rounded))
+        .foregroundColor(tint)
+        .padding(.horizontal, active ? 24 : 15)
+        .frame(height: active ? 40 : 32)
+        .background(Capsule().fill(Color.black))
         .overlay(
-            Capsule().stroke(statusColor.opacity(0.35), lineWidth: 1)
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active || reduceMotion)) { tick in
+                let pulse = active && !reduceMotion ? 0.72 + 0.24 * sin(tick.date.timeIntervalSinceReferenceDate * 4) : 0.7
+                Capsule().stroke(tint.opacity(pulse), lineWidth: active || done ? 1.5 : 1)
+                    .shadow(color: tint.opacity(active || done ? pulse : 0.25), radius: active || done ? 7 : 3)
+            }
         )
-        .clipShape(Capsule())
-        .fixedSize(horizontal: true, vertical: false)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78), value: active)
+        .animation(.easeInOut(duration: 0.2), value: done)
+        .accessibilityElement(children: .combine)
     }
 
     private func brandMark(size: CGFloat) -> some View {

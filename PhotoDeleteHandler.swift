@@ -18,6 +18,12 @@ final class PhotoDeleteHandler: ObservableObject {
         struct Item: Decodable, Hashable {
             let filename: String
             let timestamp: TimeInterval?
+            let size: Int64?
+            var seconds: Double? {
+                guard let t = timestamp, t.isFinite, t > 0 else { return nil }
+                let value = t >= 100_000_000_000 ? t / 1000 : t
+                return value < 100_000_000_000 ? value : nil
+            }
         }
         let requestId: String
         let items: [Item]
@@ -28,16 +34,29 @@ final class PhotoDeleteHandler: ObservableObject {
         let status: String
         let deletedCount: Int
         let deletedFilenames: [String]
+        let unmatchedFilenames: [String]
         let message: String
     }
 
-    private struct Candidate {
-        let asset: PHAsset
-        let filename: String
+    private var unmatched: [String] = []
+    private var foreground = false
+    private var timer: Timer?
+
+    @MainActor func monitorDeletes(_ active: Bool) {
+        worker.async { self.foreground = active }
+        timer?.invalidate()
+        timer = nil
+        guard active else { return }
+        checkAndProcessPendingDelete()
+        let tick = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.checkAndProcessPendingDelete()
+        }
+        RunLoop.main.add(tick, forMode: .common)
+        timer = tick
     }
 
     // Only the serial worker reads or changes the request state.
-    private let worker = DispatchQueue(label: "com.truststore.companion.delete", qos: .utility)
+    private let worker = DispatchQueue(label: "com.truststore.companion.delete", qos: .userInitiated)
     private let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private var isProcessingDelete = false
     private var incomplete: (data: Data, since: Date)?
@@ -51,14 +70,15 @@ final class PhotoDeleteHandler: ObservableObject {
     }
 
     private func poll() {
-        guard !isProcessingDelete else { return }
+        guard foreground, !isProcessingDelete else { return }
         if let result = pendingResult {
             publish(result)
             return
         }
 
         let url = documents.appendingPathComponent("delete_request.json")
-        guard let data = try? Data(contentsOf: url) else {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
             incomplete = nil
             return
         }
@@ -73,6 +93,7 @@ final class PhotoDeleteHandler: ObservableObject {
         }
         incomplete = nil
         isProcessingDelete = true
+        unmatched = []
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         let id = request?.requestId ?? (object?["requestId"] as? String) ?? ""
         do {
@@ -87,7 +108,7 @@ final class PhotoDeleteHandler: ObservableObject {
             return
         }
 
-        show("جاري حذف \(request.items.count) صور...", busy: true)
+        show("جاري حذف \(request.items.count) صورة...", busy: true)
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             self.worker.async {
                 guard status == .authorized else {
@@ -100,42 +121,117 @@ final class PhotoDeleteHandler: ObservableObject {
     }
 
     private func stem(_ name: String) -> String {
-        ((name as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+        let key = ((name as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+        if key.hasPrefix("img_e"), key.count > 5, key.dropFirst(5).allSatisfy({ $0.isNumber }) {
+            return "img_" + String(key.dropFirst(5))
+        }
+        return key
+    }
+
+    static func dcimName(_ asset: PHAsset) -> String? {
+        guard asset.responds(to: Selector(("filename"))) else { return nil }
+        return asset.value(forKey: "filename") as? String
+    }
+
+    private func resourceSize(_ resource: PHAssetResource) -> Int64? {
+        guard resource.responds(to: Selector(("fileSize"))) else { return nil }
+        return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value
+    }
+
+    private func closest(_ candidates: [PHAsset], to item: Request.Item) -> PHAsset? {
+        var matches = candidates
+        if matches.count > 1, let size = item.size, size > 0 {
+            let exact = matches.filter { asset in
+                PHAssetResource.assetResources(for: asset).contains { resourceSize($0) == size }
+            }
+            if !exact.isEmpty { matches = exact }
+        }
+        if matches.count <= 1 { return matches.first }
+        guard let t = item.seconds else { return nil }
+        var best: PHAsset?
+        var distance = Double.infinity
+        for asset in matches {
+            let dates = [asset.creationDate, asset.modificationDate].compactMap { $0 }
+            guard let delta = dates.map({ abs($0.timeIntervalSince1970 - t) }).min() else { continue }
+            if delta < distance {
+                best = asset
+                distance = delta
+            } else if delta == distance {
+                best = nil
+            }
+        }
+        return best
     }
 
     private func process(_ request: Request) {
-        let wanted = Set(request.items.map { stem($0.filename) })
+        let keys = request.items.map { stem($0.filename) }
+        let wanted = Set(keys)
         let options = PHFetchOptions()
         options.includeHiddenAssets = true
-        var groups: [String: [Candidate]] = [:]
+        var groups: [String: [PHAsset]] = [:]
         PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in
-            autoreleasepool {
-                guard let name = PHAssetResource.assetResources(for: asset).first?.originalFilename else { return }
-                let key = self.stem(name)
-                if wanted.contains(key) {
-                    groups[key, default: []].append(Candidate(asset: asset, filename: name))
-                }
+            guard let name = Self.dcimName(asset) else { return }
+            let key = self.stem(name)
+            if wanted.contains(key) { groups[key, default: []].append(asset) }
+        }
+
+        var selected: [Int: PHAsset] = [:]
+        var seen = Set<String>()
+        for (i, item) in request.items.enumerated() {
+            if let matches = groups[keys[i]], let asset = closest(matches, to: item),
+               seen.insert(asset.localIdentifier).inserted {
+                selected[i] = asset
             }
         }
 
-        var selected: [Candidate] = []
-        var seen = Set<String>()
-        for item in request.items {
-            guard let matches = groups[stem(item.filename)],
-                  let target = closest(matches, timestamp: item.timestamp) else { continue }
-            if seen.insert(target.asset.localIdentifier).inserted { selected.append(target) }
+        // Bound predicate complexity even when many months are represented.
+        let missing = request.items.indices.filter { selected[$0] == nil && request.items[$0].seconds != nil }
+        let radius: Double = 72 * 3600
+        var byName: [Int: [PHAsset]] = [:]
+        var bySize: [Int: [PHAsset]] = [:]
+        for start in stride(from: 0, to: missing.count, by: 64) {
+            let batch = missing[start..<min(start + 64, missing.count)]
+            let windows = batch.compactMap { i -> NSPredicate? in
+                guard let t = request.items[i].seconds else { return nil }
+                return NSPredicate(format: "creationDate BETWEEN %@",
+                    [Date(timeIntervalSince1970: t - radius), Date(timeIntervalSince1970: t + radius)] as NSArray)
+            }
+            options.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: windows)
+            PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in
+                guard !seen.contains(asset.localIdentifier), let date = asset.creationDate else { return }
+                let resources = PHAssetResource.assetResources(for: asset)
+                let names = Set(resources.map { self.stem($0.originalFilename) })
+                let sizes = Set(resources.compactMap { self.resourceSize($0) })
+                for i in batch {
+                    let item = request.items[i]
+                    guard let t = item.seconds, abs(date.timeIntervalSince1970 - t) <= radius else { continue }
+                    if names.contains(keys[i]) {
+                        byName[i, default: []].append(asset)
+                    } else if let size = item.size, size > 0, sizes.contains(size) {
+                        bySize[i, default: []].append(asset)
+                    }
+                }
+            }
         }
-
+        // Reserve name matches before considering size-only evidence.
+        for pool in [byName, bySize] {
+            for i in missing where selected[i] == nil {
+                guard let matches = pool[i], let asset = closest(matches, to: request.items[i]),
+                      seen.insert(asset.localIdentifier).inserted else { continue }
+                selected[i] = asset
+            }
+        }
+        unmatched = request.items.indices.filter { selected[$0] == nil }.map { request.items[$0].filename }
         let id = request.requestId
         guard !selected.isEmpty else {
             finish(id, "error", "تعذّر تحديد الصور المطلوبة بدقة")
             return
         }
-        let assets = selected.map(\.asset)
-        let names = selected.map(\.filename)
-        let partial = names.count < Set(request.items).count
+        let assets = Array(selected.values)
+        let names = selected.keys.sorted().map { request.items[$0].filename }
+        let partial = !unmatched.isEmpty
         if names.count != request.items.count {
-            show("جاري حذف \(names.count) صور...", busy: true)
+            show("جاري حذف \(names.count) صورة...", busy: true)
         }
         PHPhotoLibrary.shared().performChanges({
             PHAssetChangeRequest.deleteAssets(assets as NSArray)
@@ -143,8 +239,8 @@ final class PhotoDeleteHandler: ObservableObject {
             self.worker.async {
                 if success {
                     let text = partial
-                        ? "تم حذف \(names.count) صور وتعذّر تحديد البقية"
-                        : "تم حذف \(names.count) صور بنجاح"
+                        ? "تم حذف \(names.count) صورة وتعذّر تحديد البقية"
+                        : "تم حذف \(names.count) صورة بنجاح"
                     self.finish(id, partial ? "error" : "ok", text, names)
                 } else if (error as? PHPhotosError)?.code == .userCancelled {
                     self.finish(id, "error", "تم إلغاء الحذف")
@@ -157,29 +253,10 @@ final class PhotoDeleteHandler: ObservableObject {
         })
     }
 
-    // Never guess when two photos are equally plausible.
-    private func closest(_ matches: [Candidate], timestamp: TimeInterval?) -> Candidate? {
-        if matches.count == 1 { return matches.first }
-        guard let timestamp = timestamp else { return nil }
-        var best: Candidate?
-        var distance = Double.infinity
-        for match in matches {
-            guard let date = match.asset.creationDate else { continue }
-            let delta = abs(date.timeIntervalSince1970 - timestamp)
-            if delta < distance {
-                best = match
-                distance = delta
-            } else if delta == distance {
-                best = nil
-            }
-        }
-        return best
-    }
-
     private func finish(_ id: String, _ status: String, _ text: String, _ names: [String] = []) {
         isProcessingDelete = false
         publish(Response(requestId: id, status: status, deletedCount: names.count,
-                         deletedFilenames: names, message: text))
+                         deletedFilenames: names, unmatchedFilenames: unmatched, message: text))
     }
 
     private func publish(_ result: Response) {

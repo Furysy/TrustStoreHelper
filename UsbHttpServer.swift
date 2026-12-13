@@ -684,7 +684,7 @@ final class UsbHttpServer: ObservableObject {
         sendJson(conn: conn, status: "200 OK", json: info)
     }
 
-    /// Deletes the PhotoKit asset whose original filename matches, so the stock
+    /// Deletes the PhotoKit asset whose DCIM filename matches, so the stock
     /// Photos library database is updated alongside the removed AFC file.
     private func deleteMedia(filename: String, done: @escaping (Int, String) -> Void) {
         let wanted = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -695,12 +695,11 @@ final class UsbHttpServer: ObservableObject {
         let fetch = PHAsset.fetchAssets(with: nil)
         var targets: [PHAsset] = []
         fetch.enumerateObjects { asset, _, _ in
-            let resources = PHAssetResource.assetResources(for: asset)
-            if resources.contains(where: { $0.originalFilename.lowercased() == wanted }) {
+            if PhotoDeleteHandler.dcimName(asset)?.lowercased() == wanted {
                 targets.append(asset)
             }
         }
-        guard !targets.isEmpty else {
+        guard targets.count == 1 else {
             done(0, "No matching photo-library asset")
             return
         }
