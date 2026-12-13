@@ -13,6 +13,9 @@ struct DeviceTelemetryView: View {
     @ObservedObject var bridge: UsbHttpServer
     @StateObject private var progressAnimator = SmoothProgressAnimator()
 
+    @ObservedObject private var deletion = PhotoDeleteHandler.shared
+    @State private var shimmerStart: Date?
+
     // Trust Store brand palette (Material 3 dark + gold tonal surfaces).
     private let bgTop = Color(red: 0.043, green: 0.035, blue: 0.024)
     private let bgBottom = Color(red: 0.086, green: 0.067, blue: 0.039)
@@ -57,11 +60,9 @@ struct DeviceTelemetryView: View {
         bridge.transferBytesPerSecond / (1024 * 1024)
     }
 
-    /// Normalised transfer activity (0…1) that drives the halo cadence:
-    /// idle keeps the relaxed baseline loop, streaming speeds it up and
-    /// saturates around 12 MB/s.
     private var haloActivity: Double {
-        min(1, max(0, speedMBps / 12))
+        if deletion.notice?.busy == true { return 1 }
+        return transferring ? min(1, max(0.75, speedMBps / 12)) : 0
     }
 
     private var statusColor: Color {
@@ -73,14 +74,8 @@ struct DeviceTelemetryView: View {
     private var statusLabel: String {
         if permissionDenied { return "الإذن مرفوض" }
         if permissionNeeded { return "بانتظار إذن الصور" }
-        return transferring ? "جاري النقل" : "متصل وجاهز"
-    }
-
-    private var friendlyStatus: String {
-        if bridge.totalCount > 0 && bridge.importedCount > 0 {
-            return "تم استيراد \(bridge.importedCount) من \(bridge.totalCount)"
-        }
-        return "بانتظار الملفات الجديدة من الكمبيوتر"
+        if transferring { return "جاري النقل" }
+        return deletion.notice?.busy == true ? "جاري الحذف" : "متصل وجاهز"
     }
 
     var body: some View {
@@ -101,19 +96,35 @@ struct DeviceTelemetryView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
-            VStack(spacing: 16) {
-                header
-                Spacer(minLength: 0)
-                stateCard
-                Spacer(minLength: 0)
-                footer
+            GeometryReader { bounds in
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 16) {
+                        header
+                        Spacer(minLength: 0)
+                        stateCard
+                        Spacer(minLength: 0)
+                        footer
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 20)
+                    .frame(minHeight: bounds.size.height)
+                }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 10)
-            .padding(.bottom, 16)
         }
         .environment(\.layoutDirection, .rightToLeft)
         .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.32), value: deletion.notice)
+        .onChange(of: deletion.notice) { notice in
+            shimmerStart = notice?.success == true ? Date() : nil
+        }
+        .onChange(of: transferring) { active in
+            if active {
+                shimmerStart = nil
+            } else if bridge.importedCount > 0 && bridge.importedCount == bridge.totalCount
+                        && bridge.lastError.isEmpty && deletion.notice == nil {
+                shimmerStart = Date()
+            }
+        }
     }
 
     // MARK: - Header
@@ -183,7 +194,7 @@ struct DeviceTelemetryView: View {
     @ViewBuilder
     private var stateCard: some View {
         Group {
-            if permissionNeeded {
+            if permissionNeeded && deletion.notice == nil {
                 permissionCard
             } else if transferring {
                 transferCard
@@ -260,59 +271,49 @@ struct DeviceTelemetryView: View {
             ZStack {
                 // Free, unbounded halo (no ring / border). The centre stays
                 // empty during standby — no status dot.
-                FlashHalo(color: brand, showsCore: false, showsBackdrop: false, activity: 0)
+                FlashHalo(color: brand, showsCore: false, showsBackdrop: false,
+                          activity: haloActivity, shimmerStart: shimmerStart)
                     .frame(width: 168, height: 168)
             }
             .frame(width: 168, height: 168)
             .padding(.top, 0)
 
-            Text("جاهز للاستيراد")
+            Text(deletion.notice?.text ?? "جاهز للمزامنة")
                 .font(.system(size: 18, weight: .heavy, design: .rounded))
                 .foregroundColor(.white)
-                .lineLimit(1)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
                 .minimumScaleFactor(0.8)
 
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 11, weight: .bold))
-                Text("الاتصال جاهز")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundColor(success)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(success.opacity(0.12))
-            .clipShape(Capsule())
-
-            Text(friendlyStatus)
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                .foregroundColor(.white.opacity(0.5))
+            Text("بانتظار الأوامر من الكمبيوتر")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.65))
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
+                .opacity(deletion.notice == nil ? 1 : 0)
+                .accessibilityHidden(deletion.notice != nil)
 
             Button {
                 bridge.scanAndImportPendingFiles()
+                PhotoDeleteHandler.shared.checkAndProcessPendingDelete()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 12, weight: .bold))
-                    Text("مزامنة واستيراد الآن")
+                    Text("مزامنة الآن")
                         .font(.system(size: 13, weight: .bold, design: .rounded))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
-                .foregroundColor(brand)
+                .foregroundColor(bgTop)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .padding(.vertical, 15)
                 .background(
-                    Capsule().fill(surfaceHigh)
+                    Capsule().fill(LinearGradient(
+                        colors: [Color(red: 1, green: 0.88, blue: 0.59), brand],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
                 )
-                .overlay(
-                    Capsule().stroke(brand.opacity(0.35), lineWidth: 1)
-                )
+                .shadow(color: brand.opacity(0.18), radius: 9, y: 4)
             }
             .buttonStyle(.plain)
             .disabled(bridge.isScanning)
@@ -538,6 +539,16 @@ private struct FlashHalo: View {
     var showsBackdrop: Bool = true
     /// 0 = idle baseline cadence, 1 = fastest transfer cadence.
     var activity: Double = 0
+    var shimmerStart: Date?
+
+    private func tint(at date: Date) -> Color {
+        guard let start = shimmerStart else { return color }
+        let elapsed = date.timeIntervalSince(start)
+        guard elapsed > 0, elapsed < 1.5 else { return color }
+        let mix = 0.74 * sin(.pi * elapsed / 1.5)
+        return Color(red: 0.937 - 0.73 * mix, green: 0.757 + 0.12 * mix,
+                     blue: 0.337 + 0.30 * mix)
+    }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { context in
@@ -551,7 +562,7 @@ private struct FlashHalo: View {
             // Synchronous drawing keeps every 60 fps frame in step with the
             // display instead of being coalesced by the async rasteriser.
             Canvas(opaque: false, rendersAsynchronously: false) { ctx, size in
-                HaloOrb.draw(color: color, showsCore: showsCore, showsBackdrop: showsBackdrop,
+                HaloOrb.draw(color: tint(at: context.date), showsCore: showsCore, showsBackdrop: showsBackdrop,
                              in: &ctx, size: size, time: t, flash: flash, activity: a)
             }
         }

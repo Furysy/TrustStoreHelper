@@ -17,6 +17,7 @@ struct TrustStoreCompanionApp: App {
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
                         bridge.scanAndImportPendingFiles()
+                        PhotoDeleteHandler.shared.checkAndProcessPendingDelete()
                     }
                 }
         }

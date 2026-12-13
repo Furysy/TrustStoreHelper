@@ -8,6 +8,7 @@ targets:
     deploymentTarget: 16.0
     sources:
       - UsbHttpServer.swift
+      - PhotoDeleteHandler.swift
       - TrustStoreCompanionApp.swift
       - DeviceTelemetryView.swift
       - Assets.xcassets

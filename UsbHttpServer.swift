@@ -114,6 +114,7 @@ final class UsbHttpServer: ObservableObject {
             self.scanTimer?.invalidate()
             let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
                 self?.scanAndImportPendingFiles()
+                PhotoDeleteHandler.shared.checkAndProcessPendingDelete()
             }
             RunLoop.main.add(timer, forMode: .common)
             self.scanTimer = timer
